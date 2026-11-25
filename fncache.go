@@ -65,7 +65,11 @@ func fnCacheEnabled() bool {
 }
 
 func fnCachePath(compiler, tu uint64) string {
-	dir := filepath.Join(os.UserCacheDir(), "ahoy", "sea")
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "ahoy", "sea")
 	return filepath.Join(dir, fmt.Sprintf("fncode-v%d-%016x-%016x.gob", fnCacheVersion, compiler, tu))
 }
 

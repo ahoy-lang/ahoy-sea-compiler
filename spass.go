@@ -1437,6 +1437,9 @@ func (s *SPass) genTU(ast *ASTNode) error {
 		newEntries = make(map[uint64]fnCacheEntry)
 		// Re-intern cached literals before any worker emits new ones.
 		for _, fn := range funcs {
+			if fn.FnHash == 0 {
+				continue
+			}
 			if e, ok := cacheEntries[fn.FnHash]; ok && e.Name == fn.Name {
 				replayFnLiterals(s, e)
 				cacheUsed = true
@@ -1454,7 +1457,7 @@ func (s *SPass) genTU(ast *ASTNode) error {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if cacheOn {
+			if cacheOn && fn.FnHash != 0 {
 				if e, ok := cacheEntries[fn.FnHash]; ok && e.Name == fn.Name {
 					results[idx] = fresFromEntry(e, idx)
 					cacheMu.Lock()
@@ -1478,7 +1481,7 @@ func (s *SPass) genTU(ast *ASTNode) error {
 				r.roFixups, r.callFixups = fs.roFixups, fs.callFixups
 				r.global = !funcIsLocalSp(fn)
 				r.size = len(fs.text)
-				if cacheOn {
+				if cacheOn && fn.FnHash != 0 {
 					cacheMu.Lock()
 					newEntries[fn.FnHash] = entryFromFres(fn.Name, fn.FnHash, r, fs)
 					cacheMisses++
