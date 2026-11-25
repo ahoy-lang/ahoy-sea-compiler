@@ -2,6 +2,22 @@
 
 A complete C-to-x86-64 compiler with modern compilation pipeline written in Go.
 
+## Crash diagnostics
+
+Set `SEA_PROGRESS_FILE=/tmp/sea-progress` to have the compiler mirror the C
+file/line it is working on into a small memory-mapped file (phase, include
+chain, line). The file survives a panic or SIGSEGV; `bell-sea` reads it after
+a failed compile and prints:
+
+```
+sea compiler: last C location: repos/box2d/phys2d_abi.h:64
+sea compiler:   source: static float phys2d_pos_x(int slot);
+sea compiler:   phase: scan-header
+sea compiler:   included from: output/bell_unity.c:65
+```
+
+`bell-sea` enables this automatically and removes the temp file afterwards.
+
 ## 🚀 Quick Start
 
 ```bash
@@ -22,6 +38,21 @@ go build -o ccompiler
 - **x86-64 Code Generation:** Produces native assembly code
 - **Fast Compilation:** Sub-millisecond for simple programs
 - **4,432 Lines of Production-Quality Code**
+
+## 🧵 Thread-local storage (Ahoy tasks)
+
+Sea does not emit ELF TLS yet, but the Ahoy code generator can use
+pthread-key-backed slots when the preprocessor defines `__SEA__` (it does).
+The generated `main.h` then routes `__ahoy_frame_arena`, the scene/current
+arena pointers and the array side table through `pthread_getspecific` /
+`pthread_setspecific`, so worker arenas are genuinely per-thread under
+`ahoy ...` tasks. `pthread_once_t`, `PTHREAD_ONCE_INIT`,
+`_SC_NPROCESSORS_ONLN` and the pthread typedefs are supplied even though the
+system headers are skipped; binaries link `-lpthread`. The key is initialised
+once at process start (`ahoy_sea_tls_init`) so the hot accessor is a plain
+`pthread_getspecific`. Test coverage: `test_cases/pthread_tls.c` plus the
+Ahoy concurrency fixtures (`-sea`), including task hand-off, task results,
+per-value waits and arena-heavy string work.
 
 ## 📖 Documentation
 

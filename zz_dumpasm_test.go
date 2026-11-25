@@ -6,6 +6,9 @@ import (
 )
 
 func TestDumpAsm(t *testing.T) {
+	if os.Getenv("DUMP_TO") == "" {
+		t.Skip("DUMP_TO not set")
+	}
 	src, err := os.ReadFile("/tmp/opencode/bench/main-3m.c")
 	if err != nil {
 		t.Skip(err)

@@ -50,47 +50,39 @@ type memArrDecl struct {
 	dims []int
 }
 
-var memLocalArrays = struct {
-	sync.Mutex
-	m map[*funcState]map[string]memArrDecl
-}{m: make(map[*funcState]map[string]memArrDecl)}
-
 // MemNoteArray records an array-typed local or param for multi-dim index
 // lowering. STMT calls this right after allocating the frame slot.
 // A bare pointer with unknown dims is NOT an array object and is refused:
 // recording it would make decay checks (EXPR exIsArrayName) treat `p[i]`
 // as `(&p)[i]`. True arrays (non-pointer element or real dims) record.
+// The table lives on funcState (single owner), so no lock is needed.
 func MemNoteArray(f *funcState, name string, elem CType, dims []int) {
 	if len(dims) == 0 && elem.IsPtr {
 		return
 	}
 	cp := append([]int(nil), dims...)
-	memLocalArrays.Lock()
-	t, ok := memLocalArrays.m[f]
-	if !ok {
-		t = make(map[string]memArrDecl)
-		memLocalArrays.m[f] = t
+	if f.arrays == nil {
+		f.arrays = make(map[string]memArrDecl)
 	}
-	t[name] = memArrDecl{elem: elem, dims: cp}
-	memLocalArrays.Unlock()
+	f.arrays[name] = memArrDecl{elem: elem, dims: cp}
+}
+
+// memForgetArray drops a block-local array's dims entry (scope exit).
+func memForgetArray(f *funcState, name string) {
+	delete(f.arrays, name)
 }
 
 func memLookupArray(f *funcState, name string) (memArrDecl, bool) {
-	memLocalArrays.Lock()
-	defer memLocalArrays.Unlock()
-	t, ok := memLocalArrays.m[f]
-	if !ok {
-		return memArrDecl{}, false
-	}
-	d, ok := t[name]
+	d, ok := f.arrays[name]
 	return d, ok
 }
 
 // memForgetFunc drops a finished function's entries (frame reuse safety).
+// funcStates are per-function and discarded after the merge; nothing to do.
 func memForgetFunc(f *funcState) {
-	memLocalArrays.Lock()
-	delete(memLocalArrays.m, f)
-	memLocalArrays.Unlock()
+	if f.arrays != nil {
+		clear(f.arrays)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +323,11 @@ func memMemberInfo(sp *SPass, structName, member string) (off, size int, ty CTyp
 					ty.Size = 8
 				}
 			}
-			return m.Offset, m.Size, ty, append([]int(nil), m.Dims...), true
+			sz := m.Size
+			if sz <= 0 {
+				sz = ty.Size // m.Size may be 0 for typedef'd struct members
+			}
+			return m.Offset, sz, ty, append([]int(nil), m.Dims...), true
 		}
 	}
 	// Dotted fallback (e.g. "a.b" if a frontend ever flattens them).
@@ -455,6 +451,12 @@ func (f *funcState) memAddrOfIdent(name string, n *ASTNode) Addr {
 		sz := lv.Type.Size
 		if sz <= 0 {
 			sz = 8
+		}
+		if lv.Global {
+			// Function-static locals are registered as symbol-based
+			// LocalVars (see spStmtVarDecl); stores must go through the
+			// symbol, not an rbp-relative frame slot.
+			return Addr{Sym: lv.Sym, RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: sz}
 		}
 		return Addr{RegBase: REG_RBP, Disp: lv.Offset, Index: -1, Scale: 1, Size: sz}
 	}
@@ -640,7 +642,14 @@ func (f *funcState) memRootInfo(root *ASTNode) memRoot {
 	// Anything else (dereference, call, cast, ...): must be pointer-typed.
 	elemSpell := memStripOnePtr(sp, f.memSpelling(root))
 	elem, ok := ctypeOf(elemSpell, sp)
-	if !ok || elem.Size <= 0 {
+	if elemSpell == "" || !ok || elem.Size <= 0 {
+		// memSpelling cannot spell pointer arithmetic such as
+		// (data+loc+0). Ask the expression typer: without this the
+		// stride below fell back to 8, so (char_ptr+i)[k] read every
+		// eighth byte (stb_truetype table lookup, SDL text, etc.).
+		if ty, tok := f.exRValType(root); tok && ty.IsPtr {
+			return memRoot{ptrNode: root, elem: f.memPointed(ty)}
+		}
 		elem = CType{Name: elemSpell, Size: 8}
 	}
 	return memRoot{ptrNode: root, elem: elem}
@@ -727,6 +736,40 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 	finalSize := 8
 	nLevels := len(idxs)
 
+	// Reserve the live base/index registers across index evaluation.
+	// genRVal/materialize hand out round-robin scratches that would
+	// otherwise re-issue a live base: with a compound index such as
+	// alpha[((b0&3)<<4)|((b1>>4)&15)] the base sat in RDI while the
+	// index computation reused RDI as scratch, so the load read
+	// through a small integer (SIGSEGV). Same hazard class as the
+	// assets_load_model copyStruct fix; same cure.
+	var rsvRelease func()
+	rereserve := func() {
+		if rsvRelease != nil {
+			rsvRelease()
+			rsvRelease = nil
+		}
+		var live []int
+		if baseReg >= 0 {
+			live = append(live, baseReg)
+		}
+		if dyn >= 0 {
+			live = append(live, dyn)
+		}
+		if hasBaseAddr {
+			live = append(live, addrRegs(baseAddr)...)
+		}
+		if len(live) > 0 {
+			rsvRelease = f.reserveRegs(live...)
+		}
+	}
+	defer func() {
+		if rsvRelease != nil {
+			rsvRelease()
+		}
+	}()
+	rereserve()
+
 	for l, idx := range idxs {
 		last := l == nLevels-1
 		stride := 0
@@ -805,6 +848,9 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 			} else {
 				f.encALURegReg("add", dyn, r)
 			}
+			// The new dynamic term must survive the rest of this
+			// level and any later ones: keep it reserved.
+			rereserve()
 		}
 
 		if !last {
@@ -814,6 +860,9 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 			if needLoad {
 				lr := f.memCollapseLoad(hasBaseAddr, baseAddr, baseReg, stat, dyn)
 				baseReg, hasBaseAddr, stat, dyn = lr, false, 0, -1
+				// The reloaded base is a fresh scratch: reserve it
+				// before the next level evaluates its index.
+				rereserve()
 				// After a load the cursor is the loaded value's kind.
 				if !curIsPtr {
 					curElem, curIsPtr = f.memPointed(curElem), false
@@ -824,6 +873,9 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 	if finalSize <= 0 {
 		finalSize = 8
 	}
+	// Collapse itself hands out a scratch (r := scratchReg): keep the
+	// live terms reserved through it.
+	rereserve()
 	return f.memCollapseAddr(hasBaseAddr, baseAddr, baseReg, stat, dyn, dynStride, nLevels, finalSize)
 }
 
@@ -1357,12 +1409,12 @@ func (s *SPass) genDataInit(sym string, n *ASTNode) error {
 		if init == nil && len(decl.Children) > 0 {
 			init = decl.Children[0]
 		}
-		if funcHasWord(decl.DataType, "static") {
-			isStatic = true
-		}
-		if funcHasWord(decl.DataType, "extern") {
-			isExtern = true
-		}
+		// The current declaration decides extern/static. A previous
+		// `extern Mesh x[];` must not turn a later real definition
+		// `Mesh x[8];` into another extern (that left the symbol UND in
+		// the object and dereferenced address 0 at runtime).
+		isStatic = funcHasWord(decl.DataType, "static")
+		isExtern = funcHasWord(decl.DataType, "extern")
 	}
 	spelling = strings.TrimSpace(spelling)
 	if spelling == "" {
@@ -1399,12 +1451,23 @@ func (s *SPass) genDataInit(sym string, n *ASTNode) error {
 	if s.globals == nil {
 		s.globals = make(map[string]*Symbol)
 	}
-	if _, present := s.globals[name]; !present {
+	if g, present := s.globals[name]; !present {
 		s.globals[name] = &Symbol{
 			Name: name, IsGlobal: true, IsStatic: isStatic,
 			IsExternal: isExtern, Size: size, Type: spelling,
 			ArraySize: arrSize, Dims: append([]int(nil), dims...), Init: init,
 		}
+	} else if g != nil && decl != nil && !isExtern {
+		// A real definition supersedes an earlier extern/tentative entry:
+		// update type, array size and storage so globalAddr and references
+		// use the defined object rather than an undefined reference.
+		g.IsExternal = false
+		g.IsStatic = isStatic
+		g.Size = size
+		g.Type = spelling
+		g.ArraySize = arrSize
+		g.Dims = append([]int(nil), dims...)
+		g.Init = init
 	}
 
 	// Extern reference: undefined entry so data/text relocs resolve.
@@ -2176,7 +2239,7 @@ func (f *funcState) memInitElem(ea Addr, ch *ASTNode, spelling string, elemTy CT
 		return
 	}
 	if ch.Type == NodeString && elemTy.IsPtr {
-		lab := f.sp.strLit(spassUnescape(ch.Value))
+		lab := f.strLit(spassUnescape(ch.Value))
 		r := f.scratchReg()
 		f.encLeaRegMem(r, Addr{Sym: lab, RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: 8})
 		ea.Size = 8

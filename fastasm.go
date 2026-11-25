@@ -886,6 +886,28 @@ func (st *faState) parseDirective(line string, lineno int) error {
 		tmp[2] = byte(bits >> 16)
 		tmp[3] = byte(bits >> 24)
 		*buf = append(*buf, tmp[:]...)
+	case ".byte", ".word", ".short":
+		// Emitter uses `.byte 0` for small (<=255-byte) global arrays and
+		// `.zero N` for the tail. Supporting the narrow integer directives
+		// keeps those globals on the in-process assembler path instead of
+		// falling all the way back to GNU as (a ~3.5s penalty on bell).
+		width := 1
+		if dir == ".word" || dir == ".short" {
+			width = 2
+		}
+		buf := st.curBuf()
+		if buf == nil {
+			return fmt.Errorf("line %d: %s outside data section", lineno, dir)
+		}
+		for _, part := range faSplitTop(rest, ',') {
+			v, err := faParseInt(strings.TrimSpace(part))
+			if err != nil {
+				return fmt.Errorf("line %d: bad %s %q: %v", lineno, dir, line, err)
+			}
+			for i := 0; i < width; i++ {
+				*buf = append(*buf, byte(v>>(8*i)))
+			}
+		}
 	case ".long":
 		v, err := faParseInt(strings.Fields(rest)[0])
 		if err != nil {
@@ -1871,6 +1893,8 @@ func (st *faState) encodeLine(line, sec string, off uint64, out []byte, emitRelo
 		out, err = st.faMovzx(out, sec, off, ops, true, 2, 8, false, emitReloc)
 	case "movsbl":
 		out, err = st.faMovzx(out, sec, off, ops, false, 1, 4, true, emitReloc)
+	case "movsbq":
+		out, err = st.faMovzx(out, sec, off, ops, true, 1, 8, true, emitReloc)
 	case "movswl":
 		out, err = st.faMovzx(out, sec, off, ops, false, 2, 4, true, emitReloc)
 	case "movswq":
@@ -1881,6 +1905,8 @@ func (st *faState) encodeLine(line, sec string, off uint64, out []byte, emitRelo
 		out, err = st.faMovd(out, ops)
 	case "movsd":
 		out, err = st.faMovsd(out, sec, off, ops, emitReloc)
+	case "movss":
+		out, err = st.faMovss(out, sec, off, ops, emitReloc)
 	case "addq", "subq", "andq", "orq", "xorq", "cmpq", "cmpl", "cmp":
 		if len(ops) != 2 {
 			err = fmt.Errorf("bad %s operands", mn)
@@ -1951,10 +1977,12 @@ func (st *faState) encodeLine(line, sec string, off uint64, out []byte, emitRelo
 	case "cvtsd2ss":
 		out, err = faSSE(out, ops, 0xF2, 0x5A)
 	case "cvtsi2sd":
-		out, err = st.faCvtsi2sd(out, ops, false)
+		out, err = st.faCvtsi2sd(out, sec, off, ops, false, emitReloc)
+	case "cvtsi2sdl":
+		out, err = st.faCvtsi2sd(out, sec, off, ops, false, emitReloc)
 	case "cvtsi2sdq":
-		out, err = st.faCvtsi2sd(out, ops, true)
-	case "cvttsd2si":
+		out, err = st.faCvtsi2sd(out, sec, off, ops, true, emitReloc)
+	case "cvttsd2si", "cvttsd2siq":
 		out, err = faCvttsd2si(out, ops)
 	default:
 		if code := faJccCode(mn); code != -1 {
@@ -2376,6 +2404,56 @@ func (st *faState) faMovsd(out []byte, sec string, off uint64, ops []string, emi
 	return nil, fmt.Errorf("bad movsd operands %s, %s", src, dst)
 }
 
+func (st *faState) faMovss(out []byte, sec string, off uint64, ops []string, emitReloc bool) ([]byte, error) {
+	if len(ops) != 2 {
+		return nil, fmt.Errorf("movss needs 2 operands")
+	}
+	src, dst := ops[0], ops[1]
+	if x, ok := faParseXMM(src); ok {
+		// store: xmm -> mem
+		if y, ok := faParseXMM(dst); ok {
+			// reg-reg movss (xmm -> xmm): F3 0F 10 mod=3.
+			out = faEmitPrefix(out, 0xF3, false, y, &faAddr{isReg: true, reg: x}, false)
+			out = append(out, 0x0F, 0x10, 0xC0|byte(y&7)<<3|byte(x&7))
+			return out, nil
+		}
+		a, err := faParseAddr(dst)
+		if err != nil {
+			return nil, err
+		}
+		if a.isReg {
+			return nil, fmt.Errorf("bad movss operands %s, %s", src, dst)
+		}
+		out = faEmitPrefix(out, 0xF3, false, x, &a, false)
+		out = append(out, 0x0F, 0x11)
+		dispPos := len(out)
+		out = faEmitRM(out, x, a)
+		if a.rip {
+			return st.faRipRef(out, sec, off, dispPos+1, a.ripSym, a.ripAdd, emitReloc)
+		}
+		return out, nil
+	}
+	if x, ok := faParseXMM(dst); ok {
+		// load: mem -> xmm
+		a, err := faParseAddr(src)
+		if err != nil {
+			return nil, err
+		}
+		if a.isReg {
+			return nil, fmt.Errorf("bad movss operands %s, %s", src, dst)
+		}
+		out = faEmitPrefix(out, 0xF3, false, x, &a, false)
+		out = append(out, 0x0F, 0x10)
+		dispPos := len(out)
+		out = faEmitRM(out, x, a)
+		if a.rip {
+			return st.faRipRef(out, sec, off, dispPos+1, a.ripSym, a.ripAdd, emitReloc)
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("bad movss operands %s, %s", src, dst)
+}
+
 func (st *faState) faTestq(out []byte, ops []string) ([]byte, error) {
 	if len(ops) != 2 {
 		return nil, fmt.Errorf("testq needs 2 operands")
@@ -2664,26 +2742,41 @@ func (st *faState) faCvtSS2SD(out []byte, sec string, off uint64, ops []string, 
 	return out, nil
 }
 
-func (st *faState) faCvtsi2sd(out []byte, ops []string, w64 bool) ([]byte, error) {
+func (st *faState) faCvtsi2sd(out []byte, sec string, off uint64, ops []string, w64 bool, emitReloc bool) ([]byte, error) {
 	if len(ops) != 2 {
 		return nil, fmt.Errorf("cvtsi2sd needs 2 operands")
-	}
-	sr, ok := faParseReg(ops[0])
-	if !ok {
-		return nil, fmt.Errorf("bad cvtsi2sd source %s", ops[0])
-	}
-	if w64 && sr.size != 8 {
-		return nil, fmt.Errorf("bad cvtsi2sd source %s", ops[0])
-	}
-	if !w64 && sr.size != 4 {
-		return nil, fmt.Errorf("bad cvtsi2sd source %s", ops[0])
 	}
 	d, ok := faParseXMM(ops[1])
 	if !ok {
 		return nil, fmt.Errorf("bad cvtsi2sd destination %s", ops[1])
 	}
-	out = faEmitPrefix(out, 0xF2, w64, d, &faAddr{isReg: true, reg: sr.code}, false)
-	out = append(out, 0x0F, 0x2A, 0xC0|byte(d&7)<<3|byte(sr.code&7))
+	if sr, ok := faParseReg(ops[0]); ok {
+		if w64 && sr.size != 8 {
+			return nil, fmt.Errorf("bad cvtsi2sd source %s", ops[0])
+		}
+		if !w64 && sr.size != 4 {
+			return nil, fmt.Errorf("bad cvtsi2sd source %s", ops[0])
+		}
+		out = faEmitPrefix(out, 0xF2, w64, d, &faAddr{isReg: true, reg: sr.code}, false)
+		out = append(out, 0x0F, 0x2A, 0xC0|byte(d&7)<<3|byte(sr.code&7))
+		return out, nil
+	}
+	// Memory source (cvtsi2sdl/cvtsi2sdq mem, xmm): same F2 0F 2A opcode
+	// with ModR/M memory operand. REX.W carries the operand width.
+	a, err := faParseAddr(ops[0])
+	if err != nil {
+		return nil, fmt.Errorf("bad cvtsi2sd source %s: %v", ops[0], err)
+	}
+	if a.isReg {
+		return nil, fmt.Errorf("bad cvtsi2sd source %s", ops[0])
+	}
+	out = faEmitPrefix(out, 0xF2, w64, d, &a, false)
+	out = append(out, 0x0F, 0x2A)
+	dispPos := len(out)
+	out = faEmitRM(out, d, a)
+	if a.rip {
+		return st.faRipRef(out, sec, off, dispPos+1, a.ripSym, a.ripAdd, emitReloc)
+	}
 	return out, nil
 }
 

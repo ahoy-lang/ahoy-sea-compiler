@@ -134,6 +134,14 @@ type InstructionSelector struct {
 	slotTypes map[int]string
 
 	stackOffset int
+	// Varargs save area (per function, reset at NodeFunction). Set when
+	// the body uses va_start: holds the save-area base (rbp offset) and
+	// the va_list initial offsets.
+	vaSaveOff     int
+	vaGpOff       int
+	vaFpOff       int
+	vaOverflowOff int
+	vaActive      bool
 }
 
 // selCounters holds the globally-unique temp/label counters shared by a
@@ -207,7 +215,8 @@ func (is *InstructionSelector) MaxTemp() int {
 	return int(atomic.LoadInt64(&is.counters.tempCounter))
 }
 
-func (is *InstructionSelector) newTemp() *Operand {	if is.tempLeft == 0 {
+func (is *InstructionSelector) newTemp() *Operand {
+	if is.tempLeft == 0 {
 		const tempBatch = 256
 		base := atomic.AddInt64(&is.counters.tempCounter, tempBatch)
 		is.tempNext = base - tempBatch + 1
@@ -254,24 +263,40 @@ func cSizeOf(typ string) (size int, ok bool) {
 		}
 	}
 	longs := 0
-	var core []string
-	for _, w := range strings.Fields(t) {
-		switch w {
+	// Allocation-free word scan (strings.Fields + slice alloc'd per
+	// call; cSizeOf runs on every type lookup). Only two things
+	// matter: whether "long" appears and the FIRST other word.
+	core := ""
+	for len(t) > 0 {
+		for len(t) > 0 && (t[0] == ' ' || t[0] == '\t') {
+			t = t[1:]
+		}
+		if len(t) == 0 {
+			break
+		}
+		j := 0
+		for j < len(t) && t[j] != ' ' && t[j] != '\t' {
+			j++
+		}
+		switch t[:j] {
 		case "signed", "unsigned":
 			// no size effect
 		case "long":
 			longs++
 		default:
-			core = append(core, w)
+			if core == "" {
+				core = t[:j]
+			}
 		}
+		t = t[j:]
 	}
 	if longs > 0 {
 		return 8, true // long, long long, long int, unsigned long, ...
 	}
-	if len(core) == 0 {
+	if core == "" {
 		return 4, true // bare "unsigned" / "signed" means int
 	}
-	switch core[0] {
+	switch core {
 	case "char":
 		return 1, true
 	case "short":
@@ -285,7 +310,7 @@ func cSizeOf(typ string) (size int, ok bool) {
 	case "void":
 		return 0, true
 	case "bool":
-		return 4, true // raylib ABI: bool is a 4-byte enum; matches our mapping
+		return 1, true // C _Bool
 	case "struct __pthread_mutex":
 		return 40, true // glibc pthread_mutex_t
 	case "struct __pthread_cond":
@@ -490,7 +515,13 @@ func (is *InstructionSelector) memberArrayInfo(target *ASTNode) (elemType string
 		if envSeaDbg {
 			fmt.Fprintf(os.Stderr, "  member %q type=%q arrayLen=%d size=%d\n", m.Name, m.Type, m.ArrayLen, m.Size)
 		}
-		if m.Name == target.MemberName && m.ArrayLen > 0 {
+		if m.Name == target.MemberName && (m.ArrayLen > 0 || len(m.Dims) > 0) {
+			// Array members decay to their address. ArrayLen alone is
+			// ambiguous: flexible array members (`char data[]`) are
+			// recorded as Dims=[0] with ArrayLen==0 (no storage
+			// reserved, decaying to a pointer at the member offset).
+			// Checking ArrayLen only treated them as scalars and
+			// loaded a byte (arena_alloc returned data[0] as a pointer).
 			et := m.Type
 			sz := is.getTypeSize(et)
 			if sz <= 0 {
@@ -1145,6 +1176,7 @@ func (is *InstructionSelector) lvalueAddrSize(target *ASTNode) (addr *Operand, s
 		}
 		ptr, perr := is.selectExpression(target.Children[0])
 		if perr != nil {
+
 			return nil, 0, false, perr
 		}
 		return ptr, 8, true, nil
@@ -1532,14 +1564,22 @@ func (is *InstructionSelector) isLargeStruct(typ string) bool {
 // declared return type like "inline struct Matrix" is classified the same
 // as "struct Matrix" (a mismatch here broke the caller/callee SRet ABI for
 // inline functions such as raymath.h's MatrixMultiply).
+var storageQualifiers = []string{"static ", "inline ", "extern ", "const ", "volatile ", "register "}
+
 func stripStorageClass(typ string) string {
 	t := strings.TrimSpace(typ)
-	for _, q := range []string{"static ", "inline ", "extern ", "const ", "volatile ", "register "} {
-		for strings.HasPrefix(t, q) {
-			t = strings.TrimSpace(t[len(q):])
+	for {
+		trimmed := false
+		for _, q := range storageQualifiers {
+			if strings.HasPrefix(t, q) {
+				t = strings.TrimSpace(t[len(q):])
+				trimmed = true
+			}
+		}
+		if !trimmed {
+			return t
 		}
 	}
-	return t
 }
 
 func (is *InstructionSelector) isLargeStructHelper(typ string, visited map[string]bool) bool {
@@ -1690,6 +1730,8 @@ func (is *InstructionSelector) cloneForFunction() *InstructionSelector {
 		slotSizes:    make(map[int]int),
 		slotTypes:    make(map[int]string),
 		labelMap:     make(map[string]string),
+		// Varargs save area is per-function state (reset at NodeFunction);
+		// clones start clean like stackOffset.
 	}
 }
 
@@ -1815,8 +1857,7 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 			}
 		}
 
-	case NodeFunction:
-		// Track the function signature (skipped by parallel workers:
+	case NodeFunction: // Track the function signature (skipped by parallel workers:
 		// the pre-pass already recorded every signature and the shared
 		// tables stay read-only during the parallel phase).
 		if !is.sigsRecorded {
@@ -1838,6 +1879,7 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 		// Always reserved (unused space is just padding); the emitter
 		// accounts actual pushes in its alignment math.
 		is.stackOffset = -40
+		is.vaSaveOff, is.vaGpOff, is.vaFpOff, is.vaOverflowOff, is.vaActive = 0, 0, 0, 0, false
 		is.varCounter = 0 // Reset counter for each function
 		is.slotSizes = make(map[int]int)
 		is.slotTypes = make(map[int]string)
@@ -1999,6 +2041,53 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 				regIdx++
 			}
 		}
+		// Varargs callee save area (System V AMD64): a function using
+		// va_start must capture the incoming register contents BEFORE
+		// any call clobbers them. Layout: 6x8 GP at [0,48), 8x16 XMM
+		// at [48,176) (8-byte movsd stores leave the high halves
+		// unused; va_arg only reads the low bytes). Placed after the
+		// param saves (also pure reads of incoming regs) and before
+		// any temp-using code.
+		if functionUsesVaStart(node) {
+			is.vaSaveOff = is.stackOffset - 176
+			is.stackOffset -= 176
+			// Recompute named-arg register usage for the va_list
+			// offsets (the loop counters overcount stack params:
+			// regIdx increments there too).
+			gpReg, xmmReg, stackParams := 0, 0, 0
+			for i, param := range node.Params {
+				paramType := ""
+				if i < len(node.ParamTypes) {
+					paramType = node.ParamTypes[i]
+				}
+				if paramType == "float" || paramType == "double" {
+					if xmmReg < len(floatRegs) {
+						xmmReg++
+					} else {
+						stackParams++
+					}
+				} else {
+					if gpReg < len(argRegs)-paramRegStartIdx {
+						gpReg++
+					} else {
+						stackParams++
+					}
+				}
+				_ = param
+			}
+			is.vaGpOff = gpReg * 8
+			is.vaFpOff = 48 + xmmReg*16
+			is.vaOverflowOff = 16 + stackParams*8
+			is.vaActive = true
+			// GP regs: rdi,rsi,rdx,rcx,r8,r9 (hidden ret shifted
+			// numbering is irrelevant: save every arg reg as entered).
+			for i, r := range argRegs {
+				is.emit(OpStore, &Operand{Type: "mem", Offset: is.vaSaveOff + i*8, DataType: "long"}, &Operand{Type: "reg", Value: r}, nil)
+			}
+			for j, xr := range floatRegs {
+				is.emit(OpMov, &Operand{Type: "mem", Offset: is.vaSaveOff + 48 + j*16, DataType: "double"}, &Operand{Type: "freg", Value: xr}, nil)
+			}
+		}
 		// Second pass: indirect struct copies (temps safe now: all
 		// param regs saved; callee-saved temps covered by usedRegs).
 		for _, pc := range pending {
@@ -2060,15 +2149,22 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 		}
 
 		if node.IsGlobal {
+			// Preserve extern-ness: `extern FILE* stdout;` declares a
+			// libc stream; defining it locally (as BSS) shadows the
+			// libc copy with a NULL pointer and breaks printf. Keep
+			// the `extern` qualifier when creating the symbol so the
+			// emitter skips the translation unit's own definition.
 			isStatic := strings.HasPrefix(strings.TrimSpace(node.DataType), "static")
+			isExtern := strings.HasPrefix(strings.TrimSpace(node.DataType), "extern")
 			is.globalVars[node.VarName] = &Symbol{
-				Name:      node.VarName,
-				IsGlobal:  true,
-				IsStatic:  isStatic,
-				Size:      varSize,
-				ArraySize: node.ArraySize,
-				Dims:      node.Dims,
-				Type:      dataType,
+				Name:       node.VarName,
+				IsGlobal:   true,
+				IsStatic:   isStatic,
+				IsExternal: isExtern, // preserve extern-ness (stdout!).
+				Size:       varSize,
+				ArraySize:  node.ArraySize,
+				Dims:       node.Dims,
+				Type:       dataType,
 			}
 			// Keep constant initializers (e.g. = 5, arrays): the
 			// emitter places them in .data instead of zeroed .comm.
@@ -2406,6 +2502,7 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 		elseLabel := is.newLabel(".L_else")
 		endLabel := is.newLabel(".L_endif")
 
+		cond = is.truthOperand(cond)
 		is.emit(OpJz, &Operand{Type: "label", Value: elseLabel}, cond, nil)
 
 		// Then branch
@@ -2435,6 +2532,7 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 			return err
 		}
 
+		cond = is.truthOperand(cond)
 		is.emit(OpJz, &Operand{Type: "label", Value: endLabel}, cond, nil)
 
 		is.breakStack = append(is.breakStack, endLabel)
@@ -2472,6 +2570,7 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 		if err != nil {
 			return err
 		}
+		cond = is.truthOperand(cond)
 		is.emit(OpJnz, &Operand{Type: "label", Value: bodyLabel}, cond, nil)
 		is.emit(OpLabel, &Operand{Type: "label", Value: endLabel}, nil, nil)
 
@@ -2510,7 +2609,13 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 			}
 		}
 
-		// Generate code
+		// Generate code (for-init vars are scoped to the loop: save and
+		// restore like a block so `for (int i..)` doesn't clobber an
+		// outer `i` after the loop).
+		savedFor := make(map[string]*Symbol, len(is.localVars))
+		for k, v := range is.localVars {
+			savedFor[k] = v
+		}
 		if init != nil {
 			is.selectNode(init)
 		}
@@ -2524,8 +2629,10 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 		if cond != nil {
 			condResult, err := is.selectExpression(cond)
 			if err != nil {
+				is.localVars = savedFor
 				return err
 			}
+			condResult = is.truthOperand(condResult)
 			is.emit(OpJz, &Operand{Type: "label", Value: endLabel}, condResult, nil)
 		}
 
@@ -2538,6 +2645,7 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 		is.breakStack = is.breakStack[:len(is.breakStack)-1]
 		is.continueStack = is.continueStack[:len(is.continueStack)-1]
 		if berr != nil {
+			is.localVars = savedFor
 			return berr
 		}
 
@@ -2548,13 +2656,35 @@ func (is *InstructionSelector) selectNode(node *ASTNode) error {
 
 		is.emit(OpJmp, &Operand{Type: "label", Value: startLabel}, nil, nil)
 		is.emit(OpLabel, &Operand{Type: "label", Value: endLabel}, nil, nil)
+		is.localVars = savedFor
 
 	case NodeBlock:
+		// Synthetic multi-declarator Blocks (`float a=.., b=..;`) are NOT
+		// a C scope — their decls belong to the enclosing scope. Only
+		// real `{ .. }` blocks snapshot/restore (inner `char* name`
+		// must not clobber outer tag `name` in nanosvg).
+		if node.NoScope {
+			for _, stmt := range node.Children {
+				if err := is.selectNode(stmt); err != nil {
+					return err
+				}
+			}
+			break
+		}
+		// Block scope: inner declarations must not clobber outer bindings
+		// of the same name. Snapshot current bindings and restore on
+		// exit; slots stay reserved via allLocalVars.
+		saved := make(map[string]*Symbol, len(is.localVars))
+		for k, v := range is.localVars {
+			saved[k] = v
+		}
 		for _, stmt := range node.Children {
 			if err := is.selectNode(stmt); err != nil {
+				is.localVars = saved
 				return err
 			}
 		}
+		is.localVars = saved
 
 	case NodeSwitch:
 		// switch (expr) { case val1: ... case val2: ... default: ... }
@@ -2752,6 +2882,29 @@ func promoteToInt(t string) string {
 	return t
 }
 
+// truthOperand converts a float/double value to an int 0/1 truth value
+// for a jump. Integer/pointer operands pass through and are tested
+// directly by the jump emitter. Without this, a float literal used as a
+// logical operand became `movq $1.0, %rax` (invalid: junk '.0').
+func (is *InstructionSelector) truthOperand(op *Operand) *Operand {
+	if !floatOperand(op) {
+		return op
+	}
+	dt := op.DataType
+	if dt != "float" && dt != "double" {
+		v := strings.TrimSpace(op.Value)
+		if strings.HasSuffix(v, "f") || strings.HasSuffix(v, "F") {
+			dt = "float"
+		} else {
+			dt = "double"
+		}
+	}
+	res := is.newTemp()
+	res.DataType = "int"
+	is.emit(OpNe, res, op, &Operand{Type: "imm", Value: "0.0", DataType: dt})
+	return res
+}
+
 // selectLogical lowers && / || with jumps so the right side runs only
 // when needed (short-circuit). Result is always int 0/1.
 func (is *InstructionSelector) selectLogical(node *ASTNode) (*Operand, error) {
@@ -2769,11 +2922,13 @@ func (is *InstructionSelector) selectLogical(node *ASTNode) (*Operand, error) {
 	if node.Operator == "&&" {
 		falseLbl := is.newLabel(".L_and_false")
 		endLbl := is.newLabel(".L_and_end")
+		left = is.truthOperand(left)
 		is.emit(OpJz, &Operand{Type: "label", Value: falseLbl}, left, nil)
 		right, err := is.selectExpression(node.Children[1])
 		if err != nil {
 			return nil, err
 		}
+		right = is.truthOperand(right)
 		is.emit(OpJz, &Operand{Type: "label", Value: falseLbl}, right, nil)
 		is.emit(OpMov, result, one, nil)
 		is.emit(OpJmp, &Operand{Type: "label", Value: endLbl}, nil, nil)
@@ -2783,11 +2938,13 @@ func (is *InstructionSelector) selectLogical(node *ASTNode) (*Operand, error) {
 	} else {
 		trueLbl := is.newLabel(".L_or_true")
 		endLbl := is.newLabel(".L_or_end")
+		left = is.truthOperand(left)
 		is.emit(OpJnz, &Operand{Type: "label", Value: trueLbl}, left, nil)
 		right, err := is.selectExpression(node.Children[1])
 		if err != nil {
 			return nil, err
 		}
+		right = is.truthOperand(right)
 		is.emit(OpJnz, &Operand{Type: "label", Value: trueLbl}, right, nil)
 		is.emit(OpMov, result, zero, nil)
 		is.emit(OpJmp, &Operand{Type: "label", Value: endLbl}, nil, nil)
@@ -2813,6 +2970,11 @@ var libcFloatFuncs = map[string]bool{
 	"roundf": true, "truncf": true, "fmodf": true, "remainderf": true,
 	"fminf": true, "fmaxf": true, "fdimf": true, "fabsf": true,
 	"copysignf": true, "fmaf": true,
+	// strtof returns float in xmm0. Without this, ahoy_scan_floats read
+	// the (garbage) integer result in rax, so every .shader uniform parsed
+	// from a sparams string became 0 and postfx (e.g. momatoman's water
+	// reflection) silently stopped working under -sea.
+	"strtof": true,
 }
 
 // libcDoubleRet names libc math functions returning double (headers
@@ -3047,6 +3209,115 @@ func (is *InstructionSelector) structArgInfo(argNode *ASTNode, arg *Operand) (st
 	return strings.TrimSpace(t), size, true
 }
 
+// lowerVaCall lowers stdarg varargs intrinsics (va_start/va_copy/va_end)
+// to the System V AMD64 register-save-area protocol and reports whether
+// the call was one of them. va_arg is unsupported (loud error). Other
+// calls report handled=false.
+func (is *InstructionSelector) lowerVaCall(node *ASTNode) (*Operand, bool, error) {
+	name := node.Name
+	switch name {
+	case "va_start", "__builtin_va_start":
+	case "va_copy", "__builtin_va_copy":
+	case "va_end", "__builtin_va_end":
+	case "va_arg", "__builtin_va_arg":
+	default:
+		return nil, false, nil
+	}
+	// Normalize the __builtin_ spelling.
+	base := name
+	for len(base) > 10 && base[:10] == "__builtin_" {
+		base = base[10:]
+	}
+	switch base {
+	case "va_end":
+		// No cleanup needed on x86-64 (save area dies with frame).
+		return &Operand{Type: "imm", Value: "0", DataType: "int"}, true, nil
+	case "va_copy":
+		if len(node.Children) < 2 {
+			return nil, true, fmt.Errorf("va_copy needs 2 arguments")
+		}
+		dstNode, srcNode := node.Children[0], node.Children[1]
+		dstAddr := is.structSrcAddr(dstNode, nil)
+		if dstAddr == nil {
+			v, err := is.selectExpression(dstNode)
+			if err != nil {
+				return nil, true, err
+			}
+			dstAddr = is.structSrcAddr(dstNode, v)
+		}
+		srcAddr := is.structSrcAddr(srcNode, nil)
+		if srcAddr == nil {
+			v, err := is.selectExpression(srcNode)
+			if err != nil {
+				return nil, true, err
+			}
+			srcAddr = is.structSrcAddr(srcNode, v)
+		}
+		if dstAddr == nil || srcAddr == nil {
+			return nil, true, fmt.Errorf("va_copy: cannot take address of va_list operand")
+		}
+		is.emitStructCopy(dstAddr, srcAddr, 24)
+		return &Operand{Type: "imm", Value: "0", DataType: "int"}, true, nil
+	case "va_arg":
+		return nil, true, fmt.Errorf("va_arg is unsupported by this compiler (in function: %s)", is.currentFunc)
+	default: // va_start
+		if len(node.Children) < 1 {
+			return nil, true, fmt.Errorf("va_start needs 1 argument")
+		}
+		if !is.vaActive {
+			return nil, true, fmt.Errorf("va_start in function without register save area (in function: %s)", is.currentFunc)
+		}
+		apNode := node.Children[0]
+		if apNode.Type != NodeIdentifier {
+			return nil, true, fmt.Errorf("va_start: va_list must be a variable (in function: %s)", is.currentFunc)
+		}
+		sym, ok := is.localVars[apNode.VarName]
+		if !ok {
+			return nil, true, fmt.Errorf("va_start: undefined va_list variable '%s'", apNode.VarName)
+		}
+		base := sym.Offset
+		// gp_offset (int @ +0), fp_offset (int @ +4).
+		gp := &Operand{Type: "mem", Offset: base, DataType: "unsigned int"}
+		is.emit(OpStore, gp, &Operand{Type: "imm", Value: strconv.Itoa(is.vaGpOff), DataType: "unsigned int"}, nil)
+		fp := &Operand{Type: "mem", Offset: base + 4, DataType: "unsigned int"}
+		is.emit(OpStore, fp, &Operand{Type: "imm", Value: strconv.Itoa(is.vaFpOff), DataType: "unsigned int"}, nil)
+		// overflow_arg_area (@ +8) = rbp + 16 + 8*stackParams.
+		tmp1 := is.newTemp()
+		is.emit(OpLoadAddr, tmp1, &Operand{Type: "mem", Offset: is.vaOverflowOff}, nil)
+		dst1 := &Operand{Type: "mem", Offset: base + 8, DataType: "void*"}
+		is.emit(OpStore, dst1, tmp1, nil)
+		// reg_save_area (@ +16) = address of save area.
+		tmp2 := is.newTemp()
+		is.emit(OpLoadAddr, tmp2, &Operand{Type: "mem", Offset: is.vaSaveOff}, nil)
+		dst2 := &Operand{Type: "mem", Offset: base + 16, DataType: "void*"}
+		is.emit(OpStore, dst2, tmp2, nil)
+		return &Operand{Type: "imm", Value: "0", DataType: "int"}, true, nil
+	}
+}
+
+// functionUsesVaStart reports whether the function body calls va_start
+// (directly, including the __builtin_ spelling). Only va_start needs the
+// register save area; va_copy/va_end alone do not.
+func functionUsesVaStart(n *ASTNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type == NodeCall && (n.Name == "va_start" || n.Name == "__builtin_va_start") {
+		return true
+	}
+	for _, c := range n.Children {
+		if functionUsesVaStart(c) {
+			return true
+		}
+	}
+	// Initializer expressions hang off Children[0] as well; walk the
+	// canonical fields too (some call nodes park args in Children).
+	if n.Target != nil && functionUsesVaStart(n.Target) {
+		return true
+	}
+	return false
+}
+
 // emitStructCopy copies size bytes from srcAddr to dstAddr in width-aware
 // chunks (a flat 8-byte copy overruns non-multiples and reads/writes past
 // the end). Both must be address temps.
@@ -3117,6 +3388,7 @@ func (is *InstructionSelector) structSrcAddr(node *ASTNode, val *Operand) *Opera
 	}
 	// Deref and anything else addressable (*mesh, casts of addresses).
 	if addr, _, ok, _ := is.lvalueAddrSize(node); ok {
+
 		return addr
 	}
 	if val != nil && (val.Type == "mem" || val.Type == "var") {
@@ -3205,6 +3477,10 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 		} else if _, ok := is.functions[node.VarName]; ok {
 			// Function name used as value (function pointer)
 			// Return a label operand representing the function address
+			return &Operand{Type: "label", Value: node.VarName}, nil
+		} else if strings.HasPrefix(node.VarName, "__ahoy_ref_") {
+			// Generated function-reference wrapper defined in a sibling TU.
+			// The linker resolves it; emit its address like any function label.
 			return &Operand{Type: "label", Value: node.VarName}, nil
 		}
 		return nil, fmt.Errorf("undefined variable: %s (in function: %s)", node.VarName, is.currentFunc)
@@ -3484,6 +3760,7 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 				is.emit(OpNeg, result, operand, nil)
 			}
 		case "!":
+			operand = is.truthOperand(operand)
 			is.emit(OpNot, result, operand, nil)
 		case "~":
 			// Bitwise NOT
@@ -3516,6 +3793,23 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 			// Dereference operator - load from pointer, width from pointee
 			// type (a char* deref must be movzbl, not 8-byte movq, or
 			// string loops read past NUL into garbage).
+			// Function-pointer deref (*fp where fp was lowered to void*)
+			// is a no-op in C: *fp is the function, which decays back to
+			// the same address for call. Emitting a 1-byte load (void*
+			// has GNU byte size 1) reads the first opcode byte (0x55 for
+			// push %rbp) and calls 0x55 → SIGSEGV in nanosvg's
+			// nsvg__parseElement (*startelCb)(...). Valid C never derefs
+			// void* for data, so any void* deref here is a function.
+			if operand.DataType != "" {
+				t := is.resolveType(strings.TrimSpace(operand.DataType))
+				for _, q := range []string{"const ", "volatile ", "static ", "extern "} {
+					t = strings.TrimSpace(strings.TrimPrefix(t, q))
+				}
+				if t == "void*" || t == "void *" {
+					operand.DataType = "void*"
+					return operand, nil
+				}
+			}
 			derefSize := 0
 			if operand.DataType != "" && strings.HasSuffix(operand.DataType, "*") {
 				derefSize = is.elemSizeForPtr(operand.DataType)
@@ -4937,6 +5231,16 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 		return value, nil
 
 	case NodeCall:
+		// Varargs intrinsics (stdarg macros that Sea stubs): lower to
+		// the System V register-save-area protocol instead of calls
+		// to undefined symbols (call 0 -> segfault). va_arg stays
+		// unsupported loudly rather than falling to a call.
+		if lowered, handled, err := is.lowerVaCall(node); handled {
+			if err != nil {
+				return nil, err
+			}
+			return lowered, nil
+		}
 		// Check if this function returns a large struct
 		var returnType string
 		if funcSig, ok := is.functions[node.Name]; ok {
@@ -5045,6 +5349,22 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 					srcAddr = is.newTemp()
 					is.emit(OpLoadAddr, srcAddr, &Operand{Type: "mem", Offset: tmpOff}, nil)
 				}
+				if srcAddr == nil && arg.Type == "temp" && is.structDefSize(arg.DataType) > 0 {
+					// Struct-value temp with no address (e.g. the
+					// `.rotation` member of a large-struct call result
+					// in bell's ahoy_model_bone_* helpers): the loaded
+					// value lives in the temp's register/stack slot.
+					// At emission, OpLoadAddr resolves a spilled temp
+					// to its spill address (the same leaq path as
+					// memory operands in the emitter), so take a
+					// synthetic pointer operand and let the emitter
+					// materialize it. The allocator consequently
+					// spills the temp to a full-size slot.
+					pa := &Operand{Type: "temp", Value: arg.Value, DataType: arg.DataType}
+					srcAddr = is.newTemp()
+					srcAddr.DataType = arg.DataType + " *"
+					is.emit(OpLoadAddr, srcAddr, pa, nil)
+				}
 				if srcAddr == nil {
 					return nil, fmt.Errorf("cannot pass struct argument (in function: %s)", is.currentFunc)
 				}
@@ -5101,7 +5421,6 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 		// Check if we need to allocate space for a large struct return
 		var retSlot *Operand
 		argStartIdx := 0
-
 
 		if returnType != "" && is.isLargeStruct(returnType) {
 			// Allocate space for return value on stack
@@ -5441,6 +5760,7 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 		endLabel := is.newLabel(".L_ternary_end")
 		result := is.newTemp()
 
+		cond = is.truthOperand(cond)
 		is.emit(OpJz, &Operand{Type: "label", Value: elseLabel}, cond, nil)
 
 		thenVal, err := is.selectExpression(node.Children[1])
@@ -5570,7 +5890,13 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 
 	case NodeBlock:
 		// Statement expression: ({ stmts; expr; })
-		// Execute all statements and return the last expression value
+		// Execute all statements and return the last expression value.
+		// Same block-scope rule as selectNode's NodeBlock (inner decls
+		// must not clobber outer bindings).
+		savedBlock := make(map[string]*Symbol, len(is.localVars))
+		for k, v := range is.localVars {
+			savedBlock[k] = v
+		}
 		var lastValue *Operand
 		var lastExprNode *ASTNode
 
@@ -5579,6 +5905,7 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 				// Expression statement - evaluate it
 				val, err := is.selectExpression(stmt.Children[0])
 				if err != nil {
+					is.localVars = savedBlock
 					return nil, err
 				}
 				lastValue = val
@@ -5587,6 +5914,7 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 				// Regular statement
 				err := is.selectNode(stmt)
 				if err != nil {
+					is.localVars = savedBlock
 					return nil, err
 				}
 			}
@@ -5594,19 +5922,26 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 
 		if lastValue == nil {
 			// No expression value, return 0
+			is.localVars = savedBlock
 			lastValue = &Operand{Type: "imm", Value: "0"}
+			return lastValue, nil
 		}
 
 		// Struct-valued statement expression: hand back the struct's
 		// ADDRESS (sea's struct-value convention). Callers such as member
 		// access and struct copies then dereference a real pointer instead
 		// of treating the first 8 loaded bytes as one.
+		// Must run BEFORE restoring savedBlock: structSrcAddr needs
+		// block-locals (__idx/__arr for bounds-checked array loads like
+		// (*(MyNode*)arr[idx])) which restore would discard.
 		if lastExprNode != nil && is.structDefSize(lastValue.DataType) > 0 {
 			if addr := is.structSrcAddr(lastExprNode, lastValue); addr != nil {
 				addr.DataType = lastValue.DataType
+				is.localVars = savedBlock
 				return addr, nil
 			}
 		}
+		is.localVars = savedBlock
 
 		return lastValue, nil
 

@@ -39,9 +39,14 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -62,6 +67,39 @@ type CType struct {
 // ctypeOf resolves a type spelling through typedefs to a CType. Pointers
 // (any trailing '*', including function pointers) are 8-byte IsPtr.
 func ctypeOf(spelling string, p *SPass) (CType, bool) {
+	// Fast path: bare base-type spellings (the majority of calls) need no
+	// storage-class strip, typedef walk, or struct lookup. Values mirror
+	// ctypeResolve exactly; anything else falls through to the slow path.
+	switch spelling {
+	case "void":
+		return CType{Name: "void", Size: 1, IsVoid: true}, true
+	case "_Bool", "bool":
+		return CType{Name: spelling, Size: 1}, true
+	case "char", "signed char":
+		return CType{Name: spelling, Size: 1, Signed: true}, true
+	case "unsigned char":
+		return CType{Name: spelling, Size: 1}, true
+	case "short", "short int", "signed short", "signed short int":
+		return CType{Name: spelling, Size: 2, Signed: true}, true
+	case "unsigned short", "unsigned short int":
+		return CType{Name: spelling, Size: 2}, true
+	case "int", "signed", "signed int", "enum":
+		return CType{Name: "int", Size: 4, Signed: true}, true
+	case "unsigned", "unsigned int":
+		return CType{Name: spelling, Size: 4}, true
+	case "long", "long int", "signed long", "signed long int":
+		return CType{Name: spelling, Size: 8, Signed: true}, true
+	case "unsigned long", "unsigned long int":
+		return CType{Name: spelling, Size: 8}, true
+	case "long long", "signed long long", "long long int":
+		return CType{Name: spelling, Size: 8, Signed: true}, true
+	case "unsigned long long", "unsigned long long int":
+		return CType{Name: spelling, Size: 8}, true
+	case "float":
+		return CType{Name: "float", Size: 4, IsFloat: true}, true
+	case "double":
+		return CType{Name: "double", Size: 8, IsFloat: true}, true
+	}
 	t := stripStorageClass(spelling)
 	// Resolve typedef chains (parser.typedefs: alias -> spelling).
 	for i := 0; i < 32; i++ {
@@ -138,6 +176,11 @@ func ctypeResolve(t string, p *SPass) (CType, bool) {
 	if strings.HasPrefix(base, "enum ") {
 		return CType{Name: "int", Size: 4, Signed: true}, true
 	}
+	// Bare struct typedef name (e.g. AhoyFn) with no `struct ` prefix:
+	// resolve directly from the struct table so members get the right size.
+	if def, ok := p.structs[base]; ok && def.Size > 0 {
+		return CType{Name: base, Size: def.Size}, true
+	}
 	if expr, ok := p.enums[base]; ok {
 		_ = expr
 		return CType{Name: "int", Size: 4, Signed: true}, true
@@ -152,6 +195,12 @@ func ctypeResolve(t string, p *SPass) (CType, bool) {
 // voting; padding-only chunks default to int), so spass agrees with both
 // TU-internal callers and external SysV code to the same degree.
 func spChunkClasses(sp *SPass, structName string) []string {
+	sp.chunkCacheMu.Lock()
+	if cached, ok := sp.chunkCache[structName]; ok {
+		sp.chunkCacheMu.Unlock()
+		return cached
+	}
+	sp.chunkCacheMu.Unlock()
 	t := strings.TrimSpace(structName)
 	for _, q := range []string{"const ", "volatile ", "static ", "extern ", "struct ", "union "} {
 		t = strings.TrimSpace(strings.TrimPrefix(t, q))
@@ -169,6 +218,9 @@ func spChunkClasses(sp *SPass, structName string) []string {
 	}
 	def, ok := sp.structs[t]
 	if !ok {
+		sp.chunkCacheMu.Lock()
+		sp.chunkCache[structName] = nil
+		sp.chunkCacheMu.Unlock()
 		return nil
 	}
 	n := (def.Size + 7) / 8
@@ -205,6 +257,9 @@ func spChunkClasses(sp *SPass, structName string) []string {
 			classes[i] = "sse"
 		}
 	}
+	sp.chunkCacheMu.Lock()
+	sp.chunkCache[structName] = classes
+	sp.chunkCacheMu.Unlock()
 	return classes
 }
 
@@ -226,6 +281,12 @@ const (
 	// KMem: value in memory described by Addr (frame slot, global, RIP
 	// data, or indirect through a register).
 	KMem
+	// KMemStruct: a >16-byte struct value in memory described by Addr
+	// (same as KMem), passed to externally-declared functions via the
+	// System V MEMORY class (byte copy to the outgoing stack area),
+	// not chunked into registers. Internal (sea-ABI) calls keep the
+	// by-pointer convention instead.
+	KMemStruct
 	// KVoid: no value (statements, void calls).
 	KVoid
 )
@@ -265,6 +326,11 @@ type LocalVar struct {
 	Offset int // negative rbp offset for frame homes
 	Global bool
 	Sym    string // global symbol name when Global
+	// Array-decay memo: exIdentifier runs per use, and the old path took a
+	// global mutex + map lookup every time. Declarations precede uses, so
+	// the first use computes once and later uses are a bool check.
+	arrayKnown bool
+	isArray    bool
 	// homedByAddr is set when a large-struct param was received by
 	// pointer and copied to its home in the prologue's alloc pass; the
 	// home pass must skip re-homing it (but still advance its register
@@ -285,6 +351,12 @@ type SPass struct {
 	funcSigs map[string]*FunctionSignature
 	globals  map[string]*Symbol // already-collected globals (from parser)
 
+	// Function-static locals, keyed by func+"\x00"+var name. Filled in
+	// genTU's sequential pass 1 (so genDataInit can use the symbol/string
+	// intern machinery without racing or deadlocking the parallel workers)
+	// and read-only during function codegen.
+	staticLocalSyms map[string]string
+
 	oLevel int // -O level: 0 = pure spill discipline; 1 = short jumps
 
 	// TU-wide output (merged in function order by the driver).
@@ -298,10 +370,21 @@ type SPass struct {
 	// Interned constants (dedup across the TU).
 	strTab   map[string]string // C unescaped bytes -> .SPS label
 	floatTab map[string]string // "D:<bits>" / "F:<bits>" -> .SPC label
+	// Reverse lookup by numeric id (1-based), filled at intern time.
+	// layoutRodata used to scan the whole strTab/floatTab map for each
+	// label (O(n^2), ~11% of bell spass time); these make it O(n).
+	strByID   []string
+	floatByID []string
 
 	// TU-defined functions (collected in genTU pass 1; calls to these
 	// resolve locally at merge instead of via PLT).
 	definedFuncs map[string]bool
+
+	// spChunkClasses memo: struct types repeat across thousands of call
+	// sites; caching the resolved classes avoids redoing typedef walks
+	// and per-member string scans for every struct arg/param.
+	chunkCache   map[string][]string
+	chunkCacheMu sync.Mutex
 
 	// Internal counters.
 	strCounter   int
@@ -320,6 +403,17 @@ type funcState struct {
 	params []LocalVar
 
 	locals map[string]*LocalVar
+	// Literals interned while compiling this function. The function cache
+	// replays them on a hit so the rodata symbols referenced by cached
+	// text/relocs still exist.
+	internedStrs   []string
+	internedFloats []string
+	// arrays is this function's array-dims side table. It used to live in
+	// a process-wide mutex-guarded map keyed by *funcState; every index
+	// expression took that lock, which serialized the parallel function
+	// workers. Each funcState is owned by exactly one worker, so the
+	// per-function map needs no locking.
+	arrays map[string]memArrDecl
 	frame  int // next free negative rbp offset (grows down, magnitudes)
 
 	text   []byte            // this function's .text bytes
@@ -336,9 +430,10 @@ type funcState struct {
 
 	// Scratch dispensers (round-robin; sound at O0, see scratchReg).
 	// rsvScratch reserves loop-held registers from the dispenser.
-	scratchIdx int
-	xmmIdx     int
-	rsvScratch uint64
+	scratchIdx    int
+	xmmIdx        int
+	rsvScratch    uint64
+	paramsEnsured bool // exEnsureParams memo
 
 	// Prologue/epilogue bookkeeping.
 	sretHome      int    // frame slot holding the hidden sret pointer
@@ -346,6 +441,15 @@ type funcState struct {
 	framePatchPos uint64 // text offset of the second sub-rsp imm32 to patch
 	paramReserve  int    // bytes reserved by the first sub (param area)
 	funcErr       error  // recovered spassError from genStmt/genRVal panics
+
+	// Varargs save area (System V AMD64): register save area frame
+	// slot and the va_list initial offsets. Set in genFunction when
+	// the body uses va_start; emitted by emitPrologue.
+	vaSaveOff     int
+	vaGpOff       int
+	vaFpOff       int
+	vaOverflowOff int
+	vaActive      bool
 
 	// Loop/switch targets for break/continue (innermost last).
 	loopStack []loopCtx
@@ -397,15 +501,17 @@ func NewSPass(structs map[string]*StructDef, typedefs map[string]string,
 	enums map[string]int, funcSigs map[string]*FunctionSignature,
 	globals map[string]*Symbol, oLevel int) *SPass {
 	return &SPass{
-		structs:      structs,
-		typedefs:     typedefs,
-		enums:        enums,
-		funcSigs:     funcSigs,
-		globals:      globals,
-		oLevel:       oLevel,
-		strTab:       make(map[string]string),
-		floatTab:     make(map[string]string),
-		definedFuncs: make(map[string]bool),
+		structs:         structs,
+		typedefs:        typedefs,
+		enums:           enums,
+		funcSigs:        funcSigs,
+		globals:         globals,
+		oLevel:          oLevel,
+		strTab:          make(map[string]string),
+		floatTab:        make(map[string]string),
+		definedFuncs:    make(map[string]bool),
+		chunkCache:      make(map[string][]string, 256),
+		staticLocalSyms: make(map[string]string),
 	}
 }
 
@@ -479,9 +585,12 @@ func (s *SPass) strLit(cooked string) string {
 	if lab, ok := s.strTab[cooked]; ok {
 		return lab
 	}
-	s.strCounter++
-	lab := fmt.Sprintf(".SPS%d", s.strCounter)
+	// Content-addressed label: the function cache replays literals from
+	// cached functions, so labels must not depend on interning order.
+	sum := sha256.Sum256([]byte(cooked))
+	lab := ".SPS_" + hex.EncodeToString(sum[:16])
 	s.strTab[cooked] = lab
+	s.strByID = append(s.strByID, cooked)
 	// Layout mirrors GAS .string (bytes + NUL); label offsets are fixed
 	// at merge time by the driver's rodata assembly.
 	syms := s.syms
@@ -496,15 +605,38 @@ func (s *SPass) floatConst(bits uint64, isFloat bool) string {
 	if isFloat {
 		key = "F:"
 	}
-	key += fmt.Sprintf("%x", bits)
+	key += strconv.FormatUint(bits, 16)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if lab, ok := s.floatTab[key]; ok {
 		return lab
 	}
-	s.floatCounter++
-	lab := fmt.Sprintf(".SPC%d", s.floatCounter)
+	sum := sha256.Sum256([]byte(key))
+	lab := ".SPC_" + hex.EncodeToString(sum[:8])
 	s.floatTab[key] = lab
+	s.floatByID = append(s.floatByID, key)
+	return lab
+}
+
+func floatLitKey(bits uint64, isFloat bool) string {
+	key := "D:"
+	if isFloat {
+		key = "F:"
+	}
+	return key + strconv.FormatUint(bits, 16)
+}
+
+// strLit/floatConst are funcState-scoped wrappers that remember which
+// rodata literals this function interned (for the codegen cache).
+func (f *funcState) strLit(cooked string) string {
+	lab := f.sp.strLit(cooked)
+	f.internedStrs = append(f.internedStrs, cooked)
+	return lab
+}
+
+func (f *funcState) floatConst(bits uint64, isFloat bool) string {
+	lab := f.sp.floatConst(bits, isFloat)
+	f.internedFloats = append(f.internedFloats, floatLitKey(bits, isFloat))
 	return lab
 }
 
@@ -514,7 +646,7 @@ func (f *funcState) localLabel(prefix string) string {
 	f.sp.labelCounter++
 	n := f.sp.labelCounter
 	f.sp.mu.Unlock()
-	return fmt.Sprintf(".SPL_%s_%d", prefix, n)
+	return ".SPL_" + prefix + "_" + strconv.Itoa(n)
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +790,7 @@ func (f *funcState) materialize(v SVal) SVal {
 	case KConst:
 		if v.Type.IsFloat {
 			bits, isF := floatBitsOf(v.Imm, v.Type)
-			lab := f.sp.floatConst(bits, isF)
+			lab := f.floatConst(bits, isF)
 			x := f.scratchXMM()
 			f.encMovXMMRip(x, lab, v.Type.Size)
 			return SVal{Kind: KXMM, Type: v.Type, Reg: x}
@@ -687,6 +819,20 @@ func (f *funcState) scratchXMM() int {
 	x := f.xmmIdx % 2
 	f.xmmIdx++
 	return x
+}
+
+// scratchXMMNot hands out an xmm0/xmm1 scratch that is different from
+// except. The 2-entry pool cannot dodge two live registers, but the common
+// hazard is a single live value in xmm0/xmm1 (a call result, a spilled
+// operand): the round-robin phase can hand back that very register, and a
+// zeroing xorpd would destroy the value before it is compared. Flipping the
+// phase register keeps the comparison honest; except >= 2 never collides.
+func (f *funcState) scratchXMMNot(except int) int {
+	z := f.scratchXMM()
+	if z == except {
+		z = 1 - z
+	}
+	return z
 }
 
 // ---------------------------------------------------------------------------
@@ -730,28 +876,38 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 	}
 	// Classify + assign: first 6 int-ish to RDI..R9, first 8 floats to
 	// xmm0..7, remainder on the stack (right-to-left push order = forward
-	// emission after alignment).
+	// emission after alignment). MEMORY-class structs (>16B to
+	// externals) go entirely on the stack (structBytes).
 	type slot struct {
-		v     SVal
-		reg   int // -1 => stack
-		isXMM bool
+		v           SVal
+		reg         int // -1 => stack
+		isXMM       bool
+		structBytes int // nonzero for MEMORY-class (stack bytes, 8-aligned)
 	}
 	var slots []slot
 	intRegs, xmmRegs := intStart, 0
 	for _, a := range args {
+		if a.Kind == KMemStruct {
+			sb := (a.Type.Size + 7) &^ 7
+			if sb < 8 {
+				sb = 8
+			}
+			slots = append(slots, slot{a, -1, false, sb})
+			continue
+		}
 		if a.Type.IsFloat {
 			if xmmRegs < 8 {
-				slots = append(slots, slot{a, xmmRegs, true})
+				slots = append(slots, slot{v: a, reg: xmmRegs, isXMM: true})
 				xmmRegs++
 			} else {
-				slots = append(slots, slot{a, -1, true})
+				slots = append(slots, slot{v: a, reg: -1, isXMM: true})
 			}
 		} else {
 			if intRegs < 6 {
-				slots = append(slots, slot{a, spIntArgRegs[intRegs], false})
+				slots = append(slots, slot{v: a, reg: spIntArgRegs[intRegs]})
 				intRegs++
 			} else {
-				slots = append(slots, slot{a, -1, false})
+				slots = append(slots, slot{v: a, reg: -1})
 			}
 		}
 	}
@@ -762,7 +918,11 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 	nStack := 0
 	for _, sl := range slots {
 		if sl.reg < 0 {
-			nStack += 8
+			if sl.structBytes > 0 {
+				nStack += sl.structBytes
+			} else {
+				nStack += 8
+			}
 		}
 	}
 	nStackAligned := (nStack + 15) &^ 15
@@ -776,18 +936,35 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 			continue
 		}
 		v := sl.v
+		if sl.structBytes > 0 {
+			// MEMORY-class struct: byte-copy the source struct onto
+			// the outgoing stack area.
+			f.copyStruct(Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: sl.structBytes}, v.Mem, v.Type.Size)
+			off += sl.structBytes
+			continue
+		}
+		// SysV stack slots are 8 bytes. Store the full slot even when the
+		// value is narrower: a 4-byte store leaves the upper half stale,
+		// and a callee reading `long`/`size_t` (printf %zd on the 7th+
+		// integer argument) then sees garbage. The source register is
+		// extended per the value's signedness before the wide store.
+		wide := v.Type
+		wide.Size = 8
 		if v.Kind == KXMM {
 			f.encMovXMMMem(v.Reg, Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, false)
 		} else if v.Kind == KReg {
-			f.encMovMemReg(Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, v.Reg, v.Type)
+			if v.Type.Size > 0 && v.Type.Size < 8 {
+				f.encMovExtend(v.Reg, v.Reg, v.Type.Size, 8, v.Type.Signed)
+			}
+			f.encMovMemReg(Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, v.Reg, wide)
 		} else if v.Kind == KMem {
 			f.encMovRegMem(REG_RAX, v.Mem, v.Type)
-			f.encMovMemReg(Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, REG_RAX, v.Type)
+			f.encMovMemReg(Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, REG_RAX, wide)
 		} else {
 			// KConst: int (possibly wide) or float.
 			if v.Type.IsFloat {
 				bits, isF := floatBitsOf(v.Imm, v.Type)
-				lab := f.sp.floatConst(bits, isF)
+				lab := f.floatConst(bits, isF)
 				sz := 8
 				if isF {
 					sz = 4
@@ -796,7 +973,7 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 				f.encMovXMMMem(REG_RAX, Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, false)
 			} else {
 				f.encMovRegImm(REG_RAX, v.Imm, v.Type)
-				f.encMovMemReg(Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, REG_RAX, v.Type)
+				f.encMovMemReg(Addr{RegBase: REG_RSP, Disp: off, Index: -1, Scale: 1, Size: 8}, REG_RAX, wide)
 			}
 		}
 		off += 8
@@ -820,7 +997,7 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 				// KConst: float via rodata, int via cvt.
 				if v.Type.IsFloat {
 					bits, isF := floatBitsOf(v.Imm, v.Type)
-					lab := f.sp.floatConst(bits, isF)
+					lab := f.floatConst(bits, isF)
 					sz := 8
 					if isF {
 						sz = 4
@@ -858,7 +1035,7 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 		}
 	}
 	if isVarArg {
-		f.encMovRegImm(REG_RAX, fmt.Sprintf("%d", nFloatArgs), CType{Name: "int", Size: 4, Signed: true})
+		f.encMovRegImm(REG_RAX, strconv.Itoa(nFloatArgs), CType{Name: "int", Size: 4, Signed: true})
 	}
 	// The call. Indirect targets load through fixed R13: the pool
 	// dispenser could hand out an already-assigned argument register
@@ -1008,6 +1185,12 @@ func (f *funcState) emitPrologue() {
 		slot := f.allocSlot(max(p.Type.Size, 1))
 		p.Offset = slot
 	}
+	// Varargs save area reservation (must be inside the param area so
+	// the first sub covers it; homes below execute before the second
+	// sub, and saves ride along after them).
+	if f.vaActive {
+		f.vaSaveOff = f.allocSlot(176)
+	}
 	// Split reservation: the param area is known now, the rest only after
 	// body codegen. Homes execute before the second sub, so the param area
 	// must already be reserved — otherwise homing writes below RSP
@@ -1074,6 +1257,16 @@ func (f *funcState) emitPrologue() {
 			stackOff += 8
 		}
 	}
+	// Varargs callee saves: capture incoming registers before the body
+	// (params were homed above without clobbering the arg regs).
+	if f.vaActive {
+		for i, r := range spIntArgRegs {
+			f.encMovMemReg(Addr{RegBase: REG_RBP, Disp: f.vaSaveOff + i*8, Index: -1, Scale: 1, Size: 8}, r, CType{Name: "void*", Size: 8, IsPtr: true})
+		}
+		for j := 0; j < 8; j++ {
+			f.encMovXMMMem(j, Addr{RegBase: REG_RBP, Disp: f.vaSaveOff + 48 + j*16, Index: -1, Scale: 1, Size: 8}, false)
+		}
+	}
 	// Frame size patch: reserve the REMAINDER (aligned) now that body
 	// codegen (below) has grown the frame. Record position, patch at
 	// function end when f.frame is final.
@@ -1126,6 +1319,61 @@ func CompileSinglePass(cp *CompilerPipeline) error {
 	return nil
 }
 
+// collectStaticLocals registers each C function-static local in .bss/.data
+// before the parallel codegen workers start. genDataInit uses the symbol
+// and string-intern tables (which take s.mu internally), so it cannot be
+// called from a worker holding s.mu. The mangled name mirrors the one
+// spStmtVarDecl looks up by function + variable name.
+func (s *SPass) collectStaticLocals(fn *ASTNode) error {
+	var walk func(n *ASTNode) error
+	walk = func(n *ASTNode) error {
+		if n == nil {
+			return nil
+		}
+		if n.Type == NodeVarDecl && strings.HasPrefix(strings.TrimSpace(n.DataType), "static ") {
+			mangled := "__sps_" + fn.Name + "_" + n.VarName
+			sn := *n
+			// Unsized char arrays from string literals have no dims from
+			// the parser; give genDataInit the placeholder it expects.
+			if len(sn.Dims) == 0 && sn.ArraySize == 0 && len(sn.Children) > 0 &&
+				sn.Children[0].Type == NodeString {
+				sn.Dims = []int{0}
+			}
+			if err := s.genDataInit(mangled, &sn); err != nil {
+				return err
+			}
+			s.staticLocalSyms[fn.Name+"\x00"+n.VarName] = mangled
+		}
+		for _, c := range n.Children {
+			if err := walk(c); err != nil {
+				return err
+			}
+		}
+		for _, c := range []*ASTNode{n.ForInit, n.ForCond, n.ForIncr, n.Target} {
+			if err := walk(c); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(fn)
+}
+
+// fres is one function's emitted result before the ordered merge.
+type fres struct {
+	idx        int
+	name       string
+	text       []byte
+	rodata     []byte
+	relocs     []ObjReloc
+	syms       []ObjSymbol
+	roFixups   []spRoFix
+	callFixups []spCallFix
+	global     bool // .globl (non-static) vs local
+	size       int  // for .size
+	err        error
+}
+
 // genTU walks top-level declarations: globals first (data/bss/comm/rodata),
 // function names collected for local-call resolution, then functions
 // (parallel codegen, ordered merge).
@@ -1149,6 +1397,11 @@ func (s *SPass) genTU(ast *ASTNode) error {
 			if len(n.Children) > 0 {
 				funcs = append(funcs, n)
 				s.definedFuncs[n.Name] = true
+				if n.HasStaticLocals {
+					if err := s.collectStaticLocals(n); err != nil {
+						return err
+					}
+				}
 			}
 		default:
 			if err := s.genGlobal(n); err != nil {
@@ -1162,20 +1415,36 @@ func (s *SPass) genTU(ast *ASTNode) error {
 			return err
 		}
 	}
-	// Pass 2 (parallel): one funcState per function.
-	type fres struct {
-		idx        int
-		name       string
-		text       []byte
-		rodata     []byte
-		relocs     []ObjReloc
-		syms       []ObjSymbol
-		roFixups   []spRoFix
-		callFixups []spCallFix
-		global     bool // .globl (non-static) vs local
-		size       int  // for .size
-		err        error
+	// Function-level cache (opt-in with SEA_FNCACHE=1): reuse emitted
+	// code for functions whose token hash is unchanged. Shared state that
+	// affects every function is folded into the TU digest, so a change
+	// to a struct/global/signature invalidates the whole cache.
+	cacheOn := fnCacheEnabled()
+	var cacheEntries map[uint64]fnCacheEntry
+	var newEntries map[uint64]fnCacheEntry
+	var cachePath string
+	var compilerHash, tuHash uint64
+	cacheUsed, cacheHits, cacheMisses := false, 0, 0
+	var cacheMu sync.Mutex
+	if cacheOn {
+		initFnCompilerHash()
+		compilerHash, tuHash = fnCompilerHash, fnTUDigest(s, funcs)
+		cachePath = fnCachePath(compilerHash, tuHash)
+		cacheEntries = loadFnCache(cachePath, compilerHash, tuHash)
+		if cacheEntries == nil {
+			cacheEntries = make(map[uint64]fnCacheEntry)
+		}
+		newEntries = make(map[uint64]fnCacheEntry)
+		// Re-intern cached literals before any worker emits new ones.
+		for _, fn := range funcs {
+			if e, ok := cacheEntries[fn.FnHash]; ok && e.Name == fn.Name {
+				replayFnLiterals(s, e)
+				cacheUsed = true
+			}
+		}
 	}
+
+	// Pass 2 (parallel): one funcState per function.
 	results := make([]fres, len(funcs))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 64) // cap workers (functions are many)
@@ -1185,8 +1454,23 @@ func (s *SPass) genTU(ast *ASTNode) error {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if cacheOn {
+				if e, ok := cacheEntries[fn.FnHash]; ok && e.Name == fn.Name {
+					results[idx] = fresFromEntry(e, idx)
+					cacheMu.Lock()
+					cacheHits++
+					cacheMu.Unlock()
+					return
+				}
+			}
 			fs := &funcState{sp: s, locals: make(map[string]*LocalVar), labels: make(map[string]uint64)}
+			t0 := time.Now()
 			err := fs.genFunction(fn)
+			if os.Getenv("SEA_PHASE_TIMING") != "" {
+				if d := time.Since(t0); d > 5*time.Millisecond {
+					fmt.Fprintf(os.Stderr, "SEA_FUNC %s %v\n", fn.Name, d)
+				}
+			}
 			r := fres{idx: idx, name: fn.Name}
 			if err == nil {
 				r.text, r.rodata = fs.text, fs.rodata
@@ -1194,6 +1478,12 @@ func (s *SPass) genTU(ast *ASTNode) error {
 				r.roFixups, r.callFixups = fs.roFixups, fs.callFixups
 				r.global = !funcIsLocalSp(fn)
 				r.size = len(fs.text)
+				if cacheOn {
+					cacheMu.Lock()
+					newEntries[fn.FnHash] = entryFromFres(fn.Name, fn.FnHash, r, fs)
+					cacheMisses++
+					cacheMu.Unlock()
+				}
 			} else {
 				r.err = fmt.Errorf("%s: %w", fn.Name, err)
 			}
@@ -1201,6 +1491,15 @@ func (s *SPass) genTU(ast *ASTNode) error {
 		}(i, fn)
 	}
 	wg.Wait()
+	if cacheOn && os.Getenv("SEA_FNCACHE_DBG") != "" {
+		fmt.Fprintf(os.Stderr, "SEA_FNCACHE hits=%d misses=%d used=%v\n", cacheHits, cacheMisses, cacheUsed)
+	}
+	if cacheOn && len(newEntries) > 0 {
+		for k, e := range newEntries {
+			cacheEntries[k] = e
+		}
+		saveFnCache(cachePath, compilerHash, tuHash, cacheEntries)
+	}
 	var errs []string
 	for _, r := range results {
 		if r.err != nil {
@@ -1292,15 +1591,12 @@ func (s *SPass) genGlobal(n *ASTNode) error {
 // (SPS labels in numeric order, then SPC labels) and registers their
 // symbols. Called once at merge; workers only intern (never emit bytes).
 func (s *SPass) layoutRodata() {
-	// Strings: .SPS1..N in order.
-	for i := 1; i <= s.strCounter; i++ {
-		lab := fmt.Sprintf(".SPS%d", i)
-		var cooked string
-		for k, v := range s.strTab {
-			if v == lab {
-				cooked = k
-				break
-			}
+	// Strings: .SPS1..N in order. strByID[i-1] is the cooked bytes
+	// interned as label .SPSi (O(1) instead of scanning strTab per label).
+	for _, cooked := range s.strByID {
+		lab := s.strTab[cooked]
+		if lab == "" {
+			lab = ".SPS_" + strconv.Itoa(len(s.strByID))
 		}
 		s.alignRodata(1)
 		off := uint64(len(s.rodata))
@@ -1308,15 +1604,11 @@ func (s *SPass) layoutRodata() {
 		s.rodata = append(s.rodata, 0)
 		s.syms = append(s.syms, ObjSymbol{Name: lab, Section: ".rodata", Offset: off})
 	}
-	// Floats: .SPC1..N in order.
-	for i := 1; i <= s.floatCounter; i++ {
-		lab := fmt.Sprintf(".SPC%d", i)
-		var key string
-		for k, v := range s.floatTab {
-			if v == lab {
-				key = k
-				break
-			}
+	// Floats: .SPC1..N in order (floatByID[i-1] is the intern key).
+	for _, key := range s.floatByID {
+		lab := s.floatTab[key]
+		if lab == "" {
+			lab = ".SPC_" + strconv.Itoa(len(s.floatByID))
 		}
 		isF := strings.HasPrefix(key, "F:")
 		var bits uint64
@@ -1479,6 +1771,56 @@ func (f *funcState) genFunction(fn *ASTNode) (err error) {
 		f.params[i] = LocalVar{Name: pname, Type: pty}
 	}
 	f.retLabel = f.localLabel("ret")
+	// Varargs callee save area: bodies using va_start need the incoming
+	// register contents captured before any call clobbers them.
+	if fn.HasVaStart {
+		f.vaActive = true
+		capGp := 6
+		if f.sret {
+			capGp--
+		}
+		gpUsed, xmmUsed, stackParams := 0, 0, 0
+		for i := range fn.Params {
+			pty, ok := ctypeOf(fn.ParamTypes[i], f.sp)
+			if !ok || pty.IsVoid {
+				continue
+			}
+			if pty.IsFloat {
+				if xmmUsed < 8 {
+					xmmUsed++
+				} else {
+					stackParams++
+				}
+				continue
+			}
+			if classes := spChunkClasses(f.sp, pty.Name); classes != nil {
+				for _, c := range classes {
+					if c == "int" {
+						if gpUsed < capGp {
+							gpUsed++
+						} else {
+							stackParams++
+						}
+					} else {
+						if xmmUsed < 8 {
+							xmmUsed++
+						} else {
+							stackParams++
+						}
+					}
+				}
+				continue
+			}
+			if gpUsed < capGp {
+				gpUsed++
+			} else {
+				stackParams++
+			}
+		}
+		f.vaGpOff = gpUsed * 8
+		f.vaFpOff = 48 + xmmUsed*16
+		f.vaOverflowOff = 16 + stackParams*8
+	}
 	f.emitPrologue()
 	// Body: all children (NodeBlock or bare statement list).
 	for _, st := range fn.Children {
@@ -1666,6 +2008,14 @@ func spassUnescape(s string) string {
 			b.WriteByte('\t')
 		case 'r':
 			b.WriteByte('\r')
+		case 'v':
+			b.WriteByte('\v')
+		case 'f':
+			b.WriteByte('\f')
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
 		case '0':
 			b.WriteByte(0)
 		case '\\':
@@ -1787,7 +2137,7 @@ func (f *funcState) truthy(v SVal) SVal {
 		// Unordered (NaN) is false: jp skips the set, leaving 0.
 		// Compare against +0.0 (self-compare would always report equal).
 		f.encMovRegImm(r, "0", one)
-		z := f.scratchXMM()
+		z := f.scratchXMMNot(v.Reg)
 		f.encSSE(0x66, 0x57, z, z)
 		f.encUcomisd(v.Reg, z)
 		done := f.localLabel("nan")
@@ -1818,7 +2168,7 @@ func (f *funcState) branchOn(v SVal, wantTrue bool, label string) {
 		// always report equal). NaN counts as false (unordered -> jump).
 		// (EXPR-agent skeleton fix: the old self-compare made every
 		// ordered float test false.)
-		z := f.scratchXMM()
+		z := f.scratchXMMNot(v.Reg)
 		f.encSSE(0x66, 0x57, z, z)
 		f.encUcomisd(v.Reg, z)
 		if wantTrue {

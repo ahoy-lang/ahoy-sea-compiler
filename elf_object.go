@@ -86,8 +86,17 @@ type faSection struct {
 
 // WriteELF writes the object file as an ELF64 relocatable object.
 func (o *ObjectFile) WriteELF(path string) error {
-	// Partition relocs by section.
-	relBySec := map[string][]ObjReloc{}
+	// Partition relocs by section. Count first: appending to a zero-length
+	// slice grew/copied the 100k-entry .text list repeatedly (~33ms on the
+	// editor unity).
+	counts := make(map[string]int, 4)
+	for _, r := range o.Relocs {
+		counts[r.Section]++
+	}
+	relBySec := make(map[string][]ObjReloc, len(counts))
+	for sec, n := range counts {
+		relBySec[sec] = make([]ObjReloc, 0, n)
+	}
 	for _, r := range o.Relocs {
 		relBySec[r.Section] = append(relBySec[r.Section], r)
 	}
@@ -113,7 +122,7 @@ func (o *ObjectFile) WriteELF(path string) error {
 		size  uint64
 		sec   string
 	}
-	var syms []faSymOut
+	syms := make([]faSymOut, 0, len(o.Symbols)+32)
 	symIdx := map[string]int{"": 0}
 	addSym := func(s faSymOut) int {
 		idx := len(syms) + 1
@@ -216,8 +225,14 @@ func (o *ObjectFile) WriteELF(path string) error {
 		}
 	}
 
-	// .strtab contents.
-	strtab := []byte{0}
+	// .strtab contents (sized once: this map/append loop covered every
+	// symbol on a 15MB object and re-grew the byte slice repeatedly).
+	strCap := 1
+	for _, s := range syms {
+		strCap += len(s.name) + 1
+	}
+	strtab := make([]byte, 1, strCap)
+	strtab[0] = 0
 	strOff := map[string]uint32{}
 	for _, s := range syms {
 		if _, ok := strOff[s.name]; !ok {
@@ -251,8 +266,11 @@ func (o *ObjectFile) WriteELF(path string) error {
 	for _, sc := range secs {
 		if len(sc.name) > 6 && sc.name[:6] == ".rela." {
 			target := sc.name[5:]
-			var buf []byte
-			for _, r := range relBySec[target] {
+			// 24 bytes per Elf64_Rela: pre-size once instead of growing
+			// the slice ~20 times on the 180k-reloc bell object.
+			relocs := relBySec[target]
+			buf := make([]byte, 0, len(relocs)*24)
+			for _, r := range relocs {
 				si, ok := symIdx[r.Symbol]
 				if !ok {
 					return fmt.Errorf("relocation against unknown symbol %q", r.Symbol)

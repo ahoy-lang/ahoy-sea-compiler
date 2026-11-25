@@ -1,12 +1,58 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"testing"
+	"time"
 )
+
+var (
+	hexPtrRe   = regexp.MustCompile(`0x[0-9a-fA-F]+`)
+	decPtrRe   = regexp.MustCompile(`[0-9]{9,}`)
+	decValueRe = regexp.MustCompile(`value=[0-9]+`)
+)
+
+// normalizeRunOutput makes pointer values and one fixture's raw decimal
+// heap address stable across compilers/ASLR (the same normalization the
+// Ahoy port's differential gate uses).
+func normalizeRunOutput(s string) string {
+	s = hexPtrRe.ReplaceAllString(s, "0xPTR")
+	s = decPtrRe.ReplaceAllString(s, "DECPTR")
+	// test_stmt_expr prints an intptr_t as `value=%ld`; heap addresses can
+	// be 8 or 9 digits depending on ASLR, so normalize the whole field.
+	s = decValueRe.ReplaceAllString(s, "value=DECPTR")
+	return s
+}
+
+func runProgram(path string) (int, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path)
+	out, err := cmd.Output()
+	code := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else {
+			code = -1
+		}
+	}
+	return code, normalizeRunOutput(string(out))
+}
+
+var testBackends = []struct {
+	name string
+	args []string
+}{
+	{"default", nil},
+	{"single-pass", []string{"-single-pass"}},
+	{"token-pass", []string{"-token-pass"}},
+}
 
 // TestCases compares the exit code of each test_cases/*.c program when
 // compiled by ahoy-sea against gcc. This mirrors the tcc test philosophy:
@@ -27,31 +73,28 @@ func TestCases(t *testing.T) {
 	for _, f := range files {
 		f := f
 		t.Run(filepath.Base(f), func(t *testing.T) {
-			seaOut := filepath.Join(os.TempDir(), "sea_"+filepath.Base(f))
 			gccOut := filepath.Join(os.TempDir(), "gcc_"+filepath.Base(f))
-
-			// Compile with sea
-			cmd := exec.Command(seaBin, f, "-o", seaOut)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("sea compile failed: %v\n%s", err, out)
-			}
-			// Compile with gcc
-			cmd = exec.Command("gcc", f, "-o", gccOut)
+			cmd := exec.Command("gcc", "-w", f, "-lm", "-o", gccOut)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("gcc compile failed: %v\n%s", err, out)
 			}
+			rcGcc, outGcc := runProgram(gccOut)
 
-			// Run sea
-			rsea := exec.Command(seaOut)
-			rsea.Run()
-			rcSea := rsea.ProcessState.ExitCode()
-			// Run gcc
-			rgcc := exec.Command(gccOut)
-			rgcc.Run()
-			rcGcc := rgcc.ProcessState.ExitCode()
-
-			if rcSea != rcGcc {
-				t.Errorf("exit code mismatch: sea=%d gcc=%d", rcSea, rcGcc)
+			for _, backend := range testBackends {
+				seaOut := filepath.Join(os.TempDir(), "sea_"+backend.name+"_"+filepath.Base(f))
+				args := append([]string{f}, backend.args...)
+				args = append(args, "-o", seaOut)
+				cmd := exec.Command(seaBin, args...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%s compile failed: %v\n%s", backend.name, err, out)
+				}
+				rcSea, outSea := runProgram(seaOut)
+				if rcSea != rcGcc {
+					t.Errorf("%s: exit code sea=%d gcc=%d", backend.name, rcSea, rcGcc)
+				}
+				if outSea != outGcc {
+					t.Errorf("%s: stdout mismatch\n sea=%q\ngcc=%q", backend.name, outSea, outGcc)
+				}
 			}
 		})
 	}

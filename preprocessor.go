@@ -4,15 +4,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 )
 
 // Preprocessor handles C preprocessor directives
 type Preprocessor struct {
-	defines      map[string]string
-	funcMacros   map[string]*FunctionMacro // Function-like macros
+	defines    map[string]string
+	funcMacros map[string]*FunctionMacro // Function-like macros
+	// macroSet is the union of defines+funcMacros keys for the hot
+	// scanHasMacro check: one hash lookup per identifier instead of two.
+	// Maintained on every define/undef (single-threaded Process path
+	// updates it directly; concurrent Define also locks).
+	macroSet     map[string]struct{}
 	includePaths []string
 	processed    map[string]bool               // Track processed files to avoid cycles
 	dirStack     []string                      // Including-file directories (innermost last)
@@ -66,6 +73,22 @@ func NewPreprocessor() *Preprocessor {
 	p.defines["STDIN_FILENO"] = "0"
 	p.defines["STDOUT_FILENO"] = "1"
 	p.defines["STDERR_FILENO"] = "2"
+	// <unistd.h> access() mode bits (header skipped; glibc values).
+	// sdl_platform.h probes ./glslc with access(path, X_OK).
+	p.defines["F_OK"] = "0"
+	p.defines["X_OK"] = "1"
+	p.defines["W_OK"] = "2"
+	p.defines["R_OK"] = "4"
+	// <fcntl.h> open flags (header skipped; glibc values). Not yet used
+	// by bell but cheap insurance against the same undefined-variable
+	// class of failure.
+	p.defines["O_RDONLY"] = "0"
+	p.defines["O_WRONLY"] = "1"
+	p.defines["O_RDWR"] = "2"
+	p.defines["O_CREAT"] = "64"
+	p.defines["O_EXCL"] = "128"
+	p.defines["O_TRUNC"] = "512"
+	p.defines["O_APPEND"] = "1024"
 	p.defines["SIGBUS"] = "7"
 	p.defines["SIG_DFL"] = "((void*)0)"
 	p.defines["SA_SIGINFO"] = "4"
@@ -138,6 +161,47 @@ func NewPreprocessor() *Preprocessor {
 	// so `{0}` is exact and folds through global .comm/.data paths).
 	p.defines["PTHREAD_MUTEX_INITIALIZER"] = "{0}"
 	p.defines["PTHREAD_COND_INITIALIZER"] = "{0}"
+	// pthread enum constants from the skipped <pthread.h>. glibc defines
+	// these as anonymous-enum members (and self-referential #defines), so
+	// when the system header is skipped they survive as plain identifiers
+	// and instruction selection reports "undefined variable". Define all
+	// the standard detachstate/mutex/protect/sched/cancel/scope enums with
+	// their glibc numeric values (first enumerator = 0, incrementing;
+	// *_NP aliases map onto the POSIX names). Covers code such as
+	// pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) in
+	// bell's engine/glue.h (ahoy_anim_request).
+	p.defines["PTHREAD_CREATE_JOINABLE"] = "0"
+	p.defines["PTHREAD_CREATE_DETACHED"] = "1"
+	p.defines["PTHREAD_MUTEX_TIMED_NP"] = "0"
+	p.defines["PTHREAD_MUTEX_RECURSIVE_NP"] = "1"
+	p.defines["PTHREAD_MUTEX_ERRORCHECK_NP"] = "2"
+	p.defines["PTHREAD_MUTEX_ADAPTIVE_NP"] = "3"
+	p.defines["PTHREAD_MUTEX_NORMAL"] = "0"
+	p.defines["PTHREAD_MUTEX_RECURSIVE"] = "1"
+	p.defines["PTHREAD_MUTEX_ERRORCHECK"] = "2"
+	p.defines["PTHREAD_MUTEX_DEFAULT"] = "0"
+	p.defines["PTHREAD_MUTEX_FAST_NP"] = "0"
+	p.defines["PTHREAD_MUTEX_STALLED"] = "0"
+	p.defines["PTHREAD_MUTEX_STALLED_NP"] = "0"
+	p.defines["PTHREAD_MUTEX_ROBUST"] = "1"
+	p.defines["PTHREAD_MUTEX_ROBUST_NP"] = "1"
+	p.defines["PTHREAD_PRIO_NONE"] = "0"
+	p.defines["PTHREAD_PRIO_INHERIT"] = "1"
+	p.defines["PTHREAD_PRIO_PROTECT"] = "2"
+	p.defines["PTHREAD_RWLOCK_PREFER_READER_NP"] = "0"
+	p.defines["PTHREAD_RWLOCK_PREFER_WRITER_NP"] = "1"
+	p.defines["PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP"] = "2"
+	p.defines["PTHREAD_RWLOCK_DEFAULT_NP"] = "0"
+	p.defines["PTHREAD_INHERIT_SCHED"] = "0"
+	p.defines["PTHREAD_EXPLICIT_SCHED"] = "1"
+	p.defines["PTHREAD_SCOPE_SYSTEM"] = "0"
+	p.defines["PTHREAD_SCOPE_PROCESS"] = "1"
+	p.defines["PTHREAD_PROCESS_PRIVATE"] = "0"
+	p.defines["PTHREAD_PROCESS_SHARED"] = "1"
+	p.defines["PTHREAD_CANCEL_ENABLE"] = "0"
+	p.defines["PTHREAD_CANCEL_DISABLE"] = "1"
+	p.defines["PTHREAD_CANCEL_DEFERRED"] = "0"
+	p.defines["PTHREAD_CANCEL_ASYNCHRONOUS"] = "1"
 	// <dlfcn.h> RTLD mode flags (header skipped; glibc bits/dlfcn.h values).
 	p.defines["RTLD_LAZY"] = "1"
 	p.defines["RTLD_NOW"] = "2"
@@ -147,10 +211,25 @@ func NewPreprocessor() *Preprocessor {
 	p.defines["RTLD_GLOBAL"] = "256"
 	p.defines["RTLD_LOCAL"] = "0"
 	p.defines["RTLD_NODELETE"] = "4096"
+	// <sys/wait.h> + <errno.h> bits used by the generated pid-alive probe
+	// (headers skipped; glibc syscall values).
+	p.defines["WNOHANG"] = "1"
+	p.defines["WUNTRACED"] = "2"
+	p.defines["WSTOPPED"] = "2"
+	p.defines["WEXITED"] = "4"
+	p.defines["WCONTINUED"] = "8"
+	p.defines["ECHILD"] = "10"
+	p.defines["errno"] = "(*__errno_location())"
 	p.defines["PTHREAD_ONCE_INIT"] = "0"
 	// Standard predefined macros (C17 hosted-ish): headers key bool,
 	// stdint and feature paths off these. Deliberately NOT defining
 	// __GNUC__/__clang__ (their branches need GNU extensions we lack).
+	// Ahoy's generated C uses this to select pthread-key-backed storage for
+	// thread-local arenas when sea has no ELF TLS support yet.
+	p.defines["__SEA__"] = "1"
+	// glibc <unistd.h> sysconf names (header skipped). x86-64 Linux values.
+	p.defines["_SC_NPROCESSORS_ONLN"] = "84"
+	p.defines["_SC_NPROCESSORS_CONF"] = "83"
 	p.defines["__STDC__"] = "1"
 	p.defines["__STDC_VERSION__"] = "201710L"
 	p.defines["__STDC_HOSTED__"] = "1"
@@ -163,6 +242,27 @@ func NewPreprocessor() *Preprocessor {
 	// stb_image/stb_truetype gate their _simd paths on this and always
 	// carry bit-identical scalar fallbacks.
 	p.defines["STBI_NO_SIMD"] = "1"
+
+	// <errno.h> is skipped (system header), but `errno` expands to
+	// (*__errno_location()) via the define below. Single-pass needs the
+	// callee signature (int* ()) to type the deref; without it the call
+	// is assumed long and `*long` fails as "deref of non-pointer long"
+	// (ahoy_pid_alive/ahoy_std_pid_alive). Default backend tolerates it
+	// (int-typed deref still emits a load), but correct is int*.
+	p.functionSigs["__errno_location"] = &FunctionSignature{
+		ReturnType: "int*",
+		ParamTypes: []string{},
+	}
+
+	// Build the hot existence set (one lookup per identifier in
+	// scanHasMacro instead of two).
+	p.macroSet = make(map[string]struct{}, len(p.defines)+len(p.funcMacros)+16)
+	for k := range p.defines {
+		p.macroSet[k] = struct{}{}
+	}
+	for k := range p.funcMacros {
+		p.macroSet[k] = struct{}{}
+	}
 
 	return p
 }
@@ -334,6 +434,10 @@ func (p *Preprocessor) Define(name, value string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.defines[name] = value
+	if p.macroSet == nil {
+		p.macroSet = make(map[string]struct{}, 16)
+	}
+	p.macroSet[name] = struct{}{}
 }
 
 func (p *Preprocessor) AddIncludePath(path string) {
@@ -646,8 +750,22 @@ func seaPPTrace(format string, args ...interface{}) {
 }
 
 func (p *Preprocessor) Process(source string) (string, error) {
-	lines := strings.Split(joinLogicalLines(stripComments(joinContinuedLines(source))), "\n")
+	// RAM guard: refuse pathological inputs up front instead of growing
+	// toward 40GB. Real TUs: bell.c is 138KB source -> 3.6MB
+	// preprocessed; gridstone unity is ~7MB. 32MB source / 64MB output
+	// is 4-8x headroom; beyond that is a runaway include/macro loop.
+	const maxPPSource = 32 << 20
+	const maxPPOutput = 64 << 20
+	if len(source) > maxPPSource {
+		return "", fmt.Errorf("preprocessor input too large (%d bytes, limit %d): possible include loop", len(source), maxPPSource)
+	}
+	lines := joinLogicalLinesSlice(splitCleanedLines(source))
 	var result strings.Builder
+	// Pre-grow to source size (most TUs expand modestly); avoids
+	// repeated regrowth while still bounded by maxPPOutput below.
+	if len(source) < maxPPOutput {
+		result.Grow(len(source))
+	}
 
 	// Stack for conditional compilation
 	type condState struct {
@@ -656,7 +774,56 @@ func (p *Preprocessor) Process(source string) (string, error) {
 	}
 	condStack := []condState{{active: true, taken: false}}
 
+	// Macro expansion is read-only with respect to preprocessor state;
+	// directives are the only writers. Collect active non-directive lines
+	// between directives and expand them in parallel, then append the
+	// chunks in order. The old per-line WriteString loop was the largest
+	// single-threaded cost (runtime.memmove in profiles).
+	pending := make([]string, 0, 1024)
+	overflow := false
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		if len(pending) == 1 {
+			result.WriteString(p.expandMacros(pending[0]))
+			result.WriteByte('\n')
+		} else {
+			workers := runtime.GOMAXPROCS(0)
+			if workers > len(pending) {
+				workers = len(pending)
+			}
+			chunks := make([][]byte, workers)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				lo := w * len(pending) / workers
+				hi := (w + 1) * len(pending) / workers
+				wg.Add(1)
+				go func(w, lo, hi int) {
+					defer wg.Done()
+					var b []byte
+					for _, line := range pending[lo:hi] {
+						b = append(b, p.expandMacros(line)...)
+						b = append(b, '\n')
+					}
+					chunks[w] = b
+				}(w, lo, hi)
+			}
+			wg.Wait()
+			for _, b := range chunks {
+				result.Write(b)
+			}
+		}
+		if result.Len() > maxPPOutput {
+			overflow = true
+		}
+		pending = pending[:0]
+	}
+
 	for i, line := range lines {
+		if progressActive {
+			progressHere(i+1, "preprocess")
+		}
 		// Substitute predefined context macros (best-effort, per line).
 		// Guarded by Contains: ReplaceAll scans the whole line even on
 		// miss, and __LINE__/__FILE__ almost never appear (~500k lines
@@ -667,10 +834,33 @@ func (p *Preprocessor) Process(source string) (string, error) {
 		if strings.Contains(line, "__FILE__") {
 			line = strings.ReplaceAll(line, "__FILE__", "\"main.c\"")
 		}
-		trimmed := strings.TrimSpace(line)
+		// Fast directive check without TrimSpace alloc: skip leading
+		// spaces/tabs, check for '#'. TrimSpace (which scans both ends
+		// and allocates a substring header per line) only runs for
+		// actual directives (a few hundred) not all 100k lines.
+		j := 0
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t' || line[j] == '\r') {
+			j++
+		}
+		isDirective := j < len(line) && line[j] == '#'
+		var trimmed string
+		if isDirective {
+			trimmed = strings.TrimSpace(line)
+			// #line/#pragma have no case in the directive switch below
+			// (they are ignored). The generated bell unity has ~36k
+			// #line lines; skip the Fields allocation for all of them.
+			if trimmed == "#line" || strings.HasPrefix(trimmed, "#line ") ||
+				trimmed == "#pragma" || strings.HasPrefix(trimmed, "#pragma ") {
+				continue
+			}
+		}
 
 		// Handle preprocessor directives
-		if strings.HasPrefix(trimmed, "#") {
+		if isDirective && strings.HasPrefix(trimmed, "#") {
+			flushPending()
+			if overflow {
+				return "", fmt.Errorf("preprocessed output exceeded %d bytes at line %d: possible include/macro loop", maxPPOutput, i+1)
+			}
 			// Whitespace may appear between # and the directive
 			// (`# define X` is valid C and SDL uses it).
 			directive := strings.Fields("#" + strings.TrimSpace(trimmed[1:]))
@@ -776,6 +966,10 @@ func (p *Preprocessor) Process(source string) (string, error) {
 								Params: params,
 								Body:   body,
 							}
+							if p.macroSet == nil {
+								p.macroSet = make(map[string]struct{}, 16)
+							}
+							p.macroSet[name] = struct{}{}
 							p.mu.Unlock()
 							continue
 						}
@@ -869,6 +1063,7 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				p.mu.Lock()
 				delete(p.defines, name)
 				delete(p.funcMacros, name)
+				delete(p.macroSet, name)
 				p.mu.Unlock()
 
 			case "#pragma":
@@ -883,11 +1078,12 @@ func (p *Preprocessor) Process(source string) (string, error) {
 
 		// Only include line if we're in an active block
 		if condStack[len(condStack)-1].active {
-			// Expand macros in the line (proper text substitution)
-			expanded := p.expandMacros(line)
-			result.WriteString(expanded)
-			result.WriteString("\n")
+			pending = append(pending, line)
 		}
+	}
+	flushPending()
+	if overflow {
+		return "", fmt.Errorf("preprocessed output exceeded %d bytes: possible include/macro loop", maxPPOutput)
 	}
 
 	return result.String(), nil
@@ -951,7 +1147,10 @@ func (p *Preprocessor) processInclude(filename string) (string, error) {
 		return "", nil
 	}
 
-	// Read file
+	// Read file. Track this header (and the include chain) for crash reports:
+	// a SIGSEGV/panic in an incomplete parser still names the header+line.
+	progressEnter(fullPath, 1, "include")
+	defer progressLeave()
 	content, err := os.ReadFile(fullPath)
 	if err != nil {
 		return "", err
@@ -962,6 +1161,12 @@ func (p *Preprocessor) processInclude(filename string) (string, error) {
 	p.processed[fullPath] = true
 
 	// Push this file's directory for relative nested includes.
+	// RAM guard: cap include nesting depth (a cycle that escapes the
+	// processed-guard, e.g. via symlinked spellings, recursed until the
+	// machine OOMed on bell's headers). 64 is far above any real depth.
+	if len(p.dirStack) > 64 {
+		return "", fmt.Errorf("include nesting too deep (possible cycle) at %s", filename)
+	}
 	p.dirStack = append(p.dirStack, filepath.Dir(fullPath))
 	defer func() { p.dirStack = p.dirStack[:len(p.dirStack)-1] }()
 
@@ -980,16 +1185,41 @@ func (p *Preprocessor) processInclude(filename string) (string, error) {
 // and // comments stripped for counting (matching C, where // ends at its
 // own newline... which we preserve by stripping only joined-away ones).
 func joinLogicalLines(source string) string {
-	lines := strings.Split(source, "\n")
-	var out []string
+	return strings.Join(joinLogicalLinesSlice(strings.Split(source, "\n")), "\n")
+}
+
+// startsWithDirective is the hot check in joinLogicalLinesSlice: unlike
+// HasPrefix(TrimSpace(line), "#") it never scans trailing whitespace and
+// never allocates a substring header (190k lines on the bell unity TU).
+func startsWithDirective(line string) bool {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return i < len(line) && line[i] == '#'
+}
+
+// joinLogicalLinesSlice is the allocation-free core of joinLogicalLines:
+// it takes already-split lines and returns merged lines without the
+// Join+re-Split round-trip that Process used to do (two 3.6MB strings +
+// 100k-slice allocs per TU). Process and processHeaderSimple use this
+// directly.
+func joinLogicalLinesSlice(lines []string) []string {
+	out := make([]string, 0, len(lines))
 	i := 0
 	for i < len(lines) {
-		if strings.HasPrefix(strings.TrimSpace(lines[i]), "#") {
-			out = append(out, lines[i])
+		line := lines[i]
+		if startsWithDirective(line) {
+			out = append(out, line)
 			i++
 			continue
 		}
-		merged := stripLineComment(lines[i])
+		// Most generated-code lines have no // comment at all; skip the
+		// quote-aware scan unless one is present.
+		merged := line
+		if strings.Index(line, "//") >= 0 {
+			merged = stripLineComment(line)
+		}
 		// Fast path: no parens means depth 0 without masking/scanning.
 		if strings.IndexAny(merged, "()") < 0 {
 			out = append(out, merged)
@@ -999,14 +1229,18 @@ func joinLogicalLines(source string) string {
 		consumed := 0
 		for parenDepthMasked(merged) > 0 && i+consumed+1 < len(lines) {
 			nxt := lines[i+consumed+1]
-			if strings.HasPrefix(strings.TrimSpace(nxt), "#") {
+			if startsWithDirective(nxt) {
 				break
 			}
 			if consumed > 500 {
 				break
 			}
 			consumed++
-			merged += " " + stripLineComment(nxt)
+			piece := nxt
+			if strings.Index(nxt, "//") >= 0 {
+				piece = stripLineComment(nxt)
+			}
+			merged += " " + piece
 		}
 		out = append(out, merged)
 		for k := 0; k < consumed; k++ {
@@ -1014,14 +1248,33 @@ func joinLogicalLines(source string) string {
 		}
 		i += 1 + consumed
 	}
-	return strings.Join(out, "\n")
+	return out
 }
 
-// stripLineComment removes a // comment honoring string literals.
+// stripLineComment removes a // comment honoring string literals. Scans
+// inline instead of allocating a masked copy of every line (the old
+// maskStrings call was ~7% of preprocessor time on the bell unity).
 func stripLineComment(s string) string {
-	m := maskStrings(s)
-	if idx := strings.Index(m, "//"); idx >= 0 {
-		return s[:idx]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' || c == '\'' {
+			q := c
+			i++
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == q {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
+			return s[:i]
+		}
 	}
 	return s
 }
@@ -1123,25 +1376,122 @@ func parenDepth(s string) int {
 // line numbers survive. Contents of strings/chars are untouched, so
 // apostrophes in comments can no longer corrupt string-aware matching
 // (e.g. `bell's` masking everything to the next quote).
+// splitCleanedLines fuses joinContinuedLines + stripComments + Split into
+// one scan: C translation phase 2 continuations are removed, // and /* */
+// comments are blanked (newlines preserved), then the buffer is split.
+// This avoids two full-source ReplaceAll copies and one extra scan per TU.
+func splitCleanedLines(source string) []string {
+	cleaned := make([]byte, 0, len(source))
+	i, n, run := 0, len(source), 0
+	// Ordinary text dominates (generated C has few quotes/comments), so
+	// copy it in bulk instead of one byte per iteration. `run` marks the
+	// start of the pending ordinary run, flushed before any special case.
+	flush := func(upto int) {
+		if upto > run {
+			cleaned = append(cleaned, source[run:upto]...)
+		}
+	}
+	for i < n {
+		c := source[i]
+		if c == '\\' {
+			if i+1 < n && source[i+1] == '\n' {
+				flush(i)
+				i += 2
+				run = i
+				continue
+			}
+			if i+2 < n && source[i+1] == '\r' && source[i+2] == '\n' {
+				flush(i)
+				i += 3
+				run = i
+				continue
+			}
+			i++
+			continue
+		}
+		if c == '"' || c == '\'' {
+			flush(i)
+			q := c
+			cleaned = append(cleaned, c)
+			i++
+			for i < n {
+				d := source[i]
+				if d == '\\' && i+1 < n && source[i+1] == '\n' {
+					i += 2
+					continue
+				}
+				if d == '\\' && i+2 < n && source[i+1] == '\r' && source[i+2] == '\n' {
+					i += 3
+					continue
+				}
+				cleaned = append(cleaned, d)
+				i++
+				if d == '\\' && i < n {
+					cleaned = append(cleaned, source[i])
+					i++
+					continue
+				}
+				if d == q {
+					break
+				}
+			}
+			run = i
+			continue
+		}
+		if c == '/' && i+1 < n && (source[i+1] == '/' || source[i+1] == '*') {
+			flush(i)
+			if source[i+1] == '/' {
+				i += 2
+				for i < n && source[i] != '\n' {
+					i++
+				}
+			} else {
+				i += 2
+				for i < n {
+					if source[i] == '*' && i+1 < n && source[i+1] == '/' {
+						i += 2
+						break
+					}
+					if source[i] == '\\' && i+1 < n && source[i+1] == '\n' {
+						i += 2
+						continue
+					}
+					if source[i] == '\\' && i+2 < n && source[i+1] == '\r' && source[i+2] == '\n' {
+						i += 3
+						continue
+					}
+					if source[i] == '\n' {
+						cleaned = append(cleaned, '\n')
+					} else {
+						cleaned = append(cleaned, ' ')
+					}
+					i++
+				}
+			}
+			run = i
+			continue
+		}
+		i++
+	}
+	flush(n)
+	// The byte slice is never mutated after this point. Point the split
+	// strings directly at it instead of copying 12MB into an immutable
+	// string first; the string headers keep the backing array alive.
+	return strings.Split(unsafe.String(unsafe.SliceData(cleaned), len(cleaned)), "\n")
+}
+
 func stripComments(source string) string {
 	var out strings.Builder
 	out.Grow(len(source))
-	i := 0
-	n := len(source)
+	i, n, start := 0, len(source), 0
 	for i < n {
 		c := source[i]
 		if c == '"' || c == '\'' {
 			q := c
-			out.WriteByte(c)
 			i++
 			for i < n {
-				out.WriteByte(source[i])
 				if source[i] == '\\' {
-					i++
-					if i < n {
-						out.WriteByte(source[i])
-						i++
-					}
+					i += 2
 					continue
 				}
 				if source[i] == q {
@@ -1152,33 +1502,38 @@ func stripComments(source string) string {
 			}
 			continue
 		}
-		if c == '/' && i+1 < n && source[i+1] == '/' {
-			// Line comment: skip to newline (keep the newline).
-			for i < n && source[i] != '\n' {
-				i++
+		if c == '/' && i+1 < n && (source[i+1] == '/' || source[i+1] == '*') {
+			// Copy the run of ordinary text before the comment in one
+			// WriteString instead of one WriteByte per byte (the old path
+			// wrote ~15MB byte-by-byte on the bell unity).
+			out.WriteString(source[start:i])
+			if source[i+1] == '/' {
+				// Line comment: skip to newline (keep the newline).
+				for i < n && source[i] != '\n' {
+					i++
+				}
+			} else {
+				// Block comment: blank it, preserving newlines.
+				i += 2
+				for i < n {
+					if source[i] == '*' && i+1 < n && source[i+1] == '/' {
+						i += 2
+						break
+					}
+					if source[i] == '\n' {
+						out.WriteByte('\n')
+					} else {
+						out.WriteByte(' ')
+					}
+					i++
+				}
 			}
+			start = i
 			continue
 		}
-		if c == '/' && i+1 < n && source[i+1] == '*' {
-			// Block comment: blank it, preserving newlines.
-			i += 2
-			for i < n {
-				if source[i] == '*' && i+1 < n && source[i+1] == '/' {
-					i += 2
-					break
-				}
-				if source[i] == '\n' {
-					out.WriteByte('\n')
-				} else {
-					out.WriteByte(' ')
-				}
-				i++
-			}
-			continue
-		}
-		out.WriteByte(c)
 		i++
 	}
+	out.WriteString(source[start:])
 	return out.String()
 }
 
@@ -1194,7 +1549,7 @@ func joinContinuedLines(source string) string {
 }
 
 func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
-	lines := strings.Split(joinLogicalLines(stripComments(joinContinuedLines(source))), "\n")
+	lines := joinLogicalLinesSlice(splitCleanedLines(source))
 	var result strings.Builder
 
 	type condState struct {
@@ -1372,21 +1727,31 @@ func includePathToken(directive []string) string {
 }
 
 func (p *Preprocessor) expandMacros(line string) string {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	// No lock: Process is single-threaded (all defines/undefs happen on
+	// this goroutine); the old per-line RLock cost ~10ms of atomics on
+	// the bell TU for zero benefit. Public Define/IsDefined keep their
+	// locks for callers on other goroutines.
 
-	// Fast path: most lines reference no macro at all. A single O(n)
-	// identifier scan avoids the O(#macros) substring search per line that
-	// the naive loop performs (2410 macros x 88k lines was the hotspot).
-	masked := maskStrings(line)
-	if !p.scanHasMacro(masked) {
+	// Fast path: most lines reference no macro at all. Single inline scan
+	// (quote-aware, no mask allocation, one hash per identifier) avoids
+	// the O(#macros) substring search per line that the naive loop
+	// performs (2410 macros x 88k lines was the hotspot).
+	if !p.hasMacroInline(line) {
 		return line
 	}
 
+	// RAM guard: a self-referential macro (e.g. #define X X+Y) would
+	// otherwise double the line every pass toward gigabytes. Cap a single
+	// expanded line at 64KB; beyond that return as-is (caller keeps the
+	// capped text, no unbounded growth).
+	const maxExpandedLine = 64 << 10
 	result := line
 	for iter := 0; iter < 50; iter++ {
 		next, changed := p.expandPass(result)
 		result = next
+		if len(result) > maxExpandedLine {
+			return result[:maxExpandedLine]
+		}
 		if !changed {
 			break
 		}
@@ -1394,8 +1759,50 @@ func (p *Preprocessor) expandMacros(line string) string {
 	return result
 }
 
+// hasMacroInline reports whether line contains a macro identifier outside
+// string/char literals, in one pass with no allocation. Replaces
+// maskStrings+scanHasMacro (two scans + mask alloc on quoted lines) for
+// the 95%-miss fast path.
+func (p *Preprocessor) hasMacroInline(s string) bool {
+	i, n := 0, len(s)
+	for i < n {
+		c := s[i]
+		if c == '"' || c == '\'' {
+			q := c
+			i++
+			for i < n {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == q {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if isIdentifierChar(c) {
+			start := i
+			i++
+			for i < n && isIdentifierChar(s[i]) {
+				i++
+			}
+			if _, ok := p.macroSet[s[start:i]]; ok {
+				return true
+			}
+			continue
+		}
+		i++
+	}
+	return false
+}
+
 // scanHasMacro reports whether any identifier outside strings is a known macro.
 func (p *Preprocessor) scanHasMacro(masked string) bool {
+	// Single-set lookup: one hash per identifier instead of two
+	// (defines miss + funcMacros miss on every non-macro word).
 	i := 0
 	for i < len(masked) {
 		if isIdentifierChar(masked[i]) {
@@ -1403,11 +1810,7 @@ func (p *Preprocessor) scanHasMacro(masked string) bool {
 			for i < len(masked) && isIdentifierChar(masked[i]) {
 				i++
 			}
-			name := masked[start:i]
-			if _, ok := p.defines[name]; ok {
-				return true
-			}
-			if _, ok := p.funcMacros[name]; ok {
+			if _, ok := p.macroSet[masked[start:i]]; ok {
 				return true
 			}
 		} else {
@@ -1419,13 +1822,35 @@ func (p *Preprocessor) scanHasMacro(masked string) bool {
 
 // expandPass performs one left-to-right macro expansion pass.
 func (p *Preprocessor) expandPass(line string) (string, bool) {
-	masked := maskStrings(line)
+	// Quote-aware single pass: copy string/char literals verbatim instead
+	// of allocating a masked copy of the whole line (maskStrings was ~21%
+	// of preprocessor time on the bell unity, mostly on quoted lines).
 	var b strings.Builder
 	b.Grow(len(line) + 8)
 	i := 0
 	changed := false
 	for i < len(line) {
 		c := line[i]
+		if c == '"' || c == '\'' {
+			q := c
+			b.WriteByte(c)
+			i++
+			for i < len(line) {
+				if line[i] == '\\' && i+1 < len(line) {
+					b.WriteByte(line[i])
+					b.WriteByte(line[i+1])
+					i += 2
+					continue
+				}
+				end := line[i] == q
+				b.WriteByte(line[i])
+				i++
+				if end {
+					break
+				}
+			}
+			continue
+		}
 		if !isIdentifierChar(c) {
 			b.WriteByte(c)
 			i++
@@ -1443,7 +1868,7 @@ func (p *Preprocessor) expandPass(line string) (string, bool) {
 				j++
 			}
 			if j < len(line) && line[j] == '(' {
-				expansion, next := p.substituteCall(line, masked, j, macro)
+				expansion, next := p.substituteCall(line, j, macro)
 				b.WriteString(expansion)
 				i = next
 				changed = true
@@ -1470,19 +1895,44 @@ func (p *Preprocessor) expandPass(line string) (string, bool) {
 // substituteCall expands a function-like macro invocation whose '(' is at
 // openIdx in line/masked. Returns the expansion and the index just past the
 // matching ')'.
-func (p *Preprocessor) substituteCall(line, masked string, openIdx int, macro *FunctionMacro) (string, int) {
+func (p *Preprocessor) substituteCall(line string, openIdx int, macro *FunctionMacro) (string, int) {
 	j := openIdx + 1 // skip (
 	depth := 1
 	var args []string
 	var cur strings.Builder
 	cur.Grow(32)
 	hasContent := false
-	for j < len(masked) && depth > 0 {
-		if masked[j] == '(' {
-			depth++
-			cur.WriteByte(line[j])
+	for j < len(line) && depth > 0 {
+		c := line[j]
+		// A quoted argument is copied verbatim; commas and parens inside
+		// it are not argument separators. This replaces the old masked
+		// copy of the line with an inline quote skip.
+		if c == '"' || c == '\'' {
+			q := c
+			cur.WriteByte(c)
+			j++
+			for j < len(line) {
+				if line[j] == '\\' && j+1 < len(line) {
+					cur.WriteByte(line[j])
+					cur.WriteByte(line[j+1])
+					j += 2
+					continue
+				}
+				end := line[j] == q
+				cur.WriteByte(line[j])
+				j++
+				if end {
+					break
+				}
+			}
 			hasContent = true
-		} else if masked[j] == ')' {
+			continue
+		}
+		if c == '(' {
+			depth++
+			cur.WriteByte(c)
+			hasContent = true
+		} else if c == ')' {
 			depth--
 			if depth == 0 {
 				if hasContent || len(args) > 0 {
@@ -1490,14 +1940,14 @@ func (p *Preprocessor) substituteCall(line, masked string, openIdx int, macro *F
 				}
 				break
 			}
-			cur.WriteByte(line[j])
+			cur.WriteByte(c)
 			hasContent = true
-		} else if masked[j] == ',' && depth == 1 {
+		} else if c == ',' && depth == 1 {
 			args = append(args, strings.TrimSpace(cur.String()))
 			cur.Reset()
 			hasContent = false
 		} else {
-			cur.WriteByte(line[j])
+			cur.WriteByte(c)
 			// NOTE: original tracked emptiness via currentArg != ""; a
 			// whitespace-only arg still counts as content there. Preserve
 			// that: any consumed char marks content.
@@ -1527,8 +1977,8 @@ func (p *Preprocessor) substituteCall(line, masked string, openIdx int, macro *F
 // single-letter param inside a message string).
 func maskStrings(s string) string {
 	// Fast path: lines without quotes (the vast majority) need no work
-	// and no allocation. IndexByte is runtime-accelerated.
-	if strings.IndexByte(s, '"') < 0 && strings.IndexByte(s, '\'') < 0 {
+	// and no allocation. IndexAny does one scan instead of two IndexByte.
+	if strings.IndexAny(s, "\"'") < 0 {
 		return s
 	}
 	b := []byte(s)
@@ -1557,8 +2007,6 @@ func maskStrings(s string) string {
 	}
 	return string(b)
 }
-
-
 
 // stringifyParam replaces #param with the quoted argument text (C #
 // operator). Skips ## (handled separately by pasteTokens).
@@ -1639,6 +2087,19 @@ func isIdentifierChar(c byte) bool {
 
 // isDeclIdent reports whether s is shaped like a C identifier (used to
 // validate scavenged header declarations).
+// isAPIMacroToken reports whether a leading return-type token is an export
+// macro (B2_API, RLAPI, SDL_DECLSPEC, SDLCALL, ...) rather than a type.
+func isAPIMacroToken(s string) bool {
+	u := strings.ToUpper(s)
+	if u == "RLAPI" || u == "SDLCALL" || u == "CALLBACK" {
+		return true
+	}
+	if strings.HasSuffix(u, "_API") || strings.Contains(u, "DECLSPEC") || strings.Contains(u, "VISIBILITY") {
+		return true
+	}
+	return false
+}
+
 func isDeclIdent(s string) bool {
 	if len(s) == 0 {
 		return false
@@ -1686,6 +2147,9 @@ func (p *Preprocessor) ExtractTypesFromHeader(filename string, content []byte) e
 
 	// First pass: collect all struct and typedef definitions
 	for i := 0; i < len(lines); i++ {
+		if progressActive {
+			progressHere(i+1, "scan-header")
+		}
 		line := strings.TrimSpace(lines[i])
 
 		// Match: typedef struct { ... } TypeName;
@@ -1696,6 +2160,9 @@ func (p *Preprocessor) ExtractTypesFromHeader(filename string, content []byte) e
 
 			for braceCount > 0 && i+1 < len(lines) {
 				i++
+				if progressActive {
+					progressHere(i+1, "scan-header")
+				}
 				nextLine := strings.TrimSpace(lines[i])
 				structDef += " " + nextLine
 				braceCount += strings.Count(nextLine, "{") - strings.Count(nextLine, "}")
@@ -2033,9 +2500,18 @@ func (p *Preprocessor) parseFunctionDeclaration(line string) {
 		return
 	}
 
-	// Last part is function name, everything before is return type
+	// Last part is function name, everything before is return type.
+	// Export/visibility macros (B2_API, RLAPI, SDL_DECLSPEC, ...) are not
+	// types: leaving one in the spelling makes ctypeOf fail, which silently
+	// downgraded `B2_API b2WorldDef b2DefaultWorldDef(void)` to a scalar
+	// return. Sea then skipped the SysV sret pointer and Box2D wrote 96
+	// bytes through a garbage RDI (Bell phys2d_init crash).
 	funcName := parts[len(parts)-1]
-	returnType := strings.Join(parts[:len(parts)-1], " ")
+	retParts := parts[:len(parts)-1]
+	for len(retParts) > 1 && isAPIMacroToken(retParts[0]) {
+		retParts = retParts[1:]
+	}
+	returnType := strings.Join(retParts, " ")
 
 	// This scanner also sees non-declaration lines (local variable
 	// initializers with calls like `float z1 = sinf(x);`, `return f(x);`,

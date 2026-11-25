@@ -103,6 +103,10 @@ func (f *funcState) genRVal(n *ASTNode) SVal {
 // lookup() would fail on every parameter use. Absent-only insertion keeps
 // shadowing intact: an inner declaration wins and is left alone.
 func (f *funcState) exEnsureParams() {
+	if f.paramsEnsured {
+		return
+	}
+	f.paramsEnsured = true
 	for i := range f.params {
 		p := &f.params[i]
 		if p.Name == "" || p.Name == "void" {
@@ -194,7 +198,7 @@ func (f *funcState) exStringLit(n *ASTNode) SVal {
 		raw = strings.ReplaceAll(inner, "\"\"", "")
 	}
 	cooked := spassUnescape(raw)
-	lab := f.sp.strLit(cooked)
+	lab := f.strLit(cooked)
 	r := f.scratchReg()
 	f.encLeaRegMem(r, Addr{Sym: lab, RegBase: -1, Index: -1, Scale: 1, Size: 8})
 	return SVal{Kind: KReg, Type: CType{Name: "char*", Size: 8, IsPtr: true}, Reg: r}
@@ -229,6 +233,17 @@ func exPromote(t CType) CType {
 // exArithType mirrors propagateArithType (instruction_selection.go) for the
 // non-pointer, non-float lattice: double > float > 64-bit/unsigned rules.
 func exArithType(op string, lt, rt CType) CType {
+	// Pointer arithmetic keeps the pointer's type (p+i, i+p, p-i).
+	// Without this, (p+i)[k] lost its pointee size and indexed in
+	// 8-byte units.
+	if op == "+" || op == "-" {
+		if lt.IsPtr {
+			return lt
+		}
+		if op == "+" && rt.IsPtr {
+			return rt
+		}
+	}
 	if lt.IsFloat || rt.IsFloat {
 		if (lt.IsFloat && lt.Size == 8) || (rt.IsFloat && rt.Size == 8) {
 			return exDoubleTy
@@ -485,6 +500,18 @@ func (f *funcState) exLValType(n *ASTNode) (CType, bool) {
 			return CType{}, false
 		}
 		if t.IsPtr {
+			// A multi-dimensional array member still denotes an array
+			// after one index: `char text[8][512]` gives `text[l]` is
+			// `char[512]`. Keep the decayed pointer type so exLValLoad
+			// takes the address instead of loading the first element
+			// (bell's AhoyLocRow.text[l] memcpy destination).
+			if base.Type == NodeMemberAccess && len(base.Children) > 0 {
+				if st, ok := f.memStructNameOf(base.Children[0], base.IsPointer); ok {
+					if _, _, _, mdims, ok := memMemberInfo(f.sp, st, base.MemberName); ok && len(mdims) > 1 {
+						return t, true
+					}
+				}
+			}
 			return f.exPointeeOf(t, n)
 		}
 		return t, true
@@ -606,6 +633,7 @@ func (f *funcState) exMemberIsArray(n *ASTNode) bool {
 	_, _, _, isArr, ok := exStructMember(f.sp, spelling, n.MemberName)
 	return ok && isArr
 }
+
 // ok=false means "unknown" (callers fall back to runtime SVal types).
 func (f *funcState) exRValType(n *ASTNode) (CType, bool) {
 	if n == nil {
@@ -826,16 +854,25 @@ func (f *funcState) exDecayIdent(n *ASTNode) SVal {
 // spellings in LocalVar.Type.Name (forward-compatible if STMT records them).
 func (f *funcState) exIsArrayName(name string, lv *LocalVar) bool {
 	if lv != nil {
+		if lv.arrayKnown {
+			return lv.isArray
+		}
+		lv.arrayKnown = true
 		if strings.Contains(lv.Type.Name, "[") {
+			lv.isArray = true
 			return true
 		}
 		if _, ok := memLookupArray(f, name); ok {
+			lv.isArray = true
 			return true
 		}
 	}
 	// File-scope arrays live only in the TU table (MEM's genDataInit);
 	// without this, globals decay to scalar loads (bell's ahoy_glue_dir).
 	if g, ok := f.sp.globals[name]; ok && g != nil && len(g.Dims) > 0 {
+		if lv != nil {
+			lv.isArray = true
+		}
 		return true
 	}
 	return false
@@ -978,10 +1015,15 @@ func (f *funcState) exBool(v SVal) SVal {
 		f.encMovExtend(r, r, 1, 4, false)
 		return SVal{Kind: KReg, Type: exIntTy, Reg: r}
 	case KXMM:
+		// A 4-byte float leaves garbage in the high half of the XMM
+		// register, and ucomisd reads 64 bits. Widen to double first.
+		if m.Type.IsFloat && m.Type.Size == 4 {
+			m = f.materialize(f.spStmtMaybeConvert(m, exDoubleTy))
+		}
 		// Compare against +0.0 (a self-compare always reports equal).
 		// Unordered (NaN) is false: jp skips the set, leaving 0.
 		f.encMovRegImm(r, "0", exIntTy)
-		z := f.scratchXMM()
+		z := f.scratchXMMNot(m.Reg)
 		f.encSSE(0x66, 0x57, z, z)
 		f.encUcomisd(m.Reg, z)
 		done := f.localLabel("ex_nant")
@@ -1044,19 +1086,13 @@ func (f *funcState) exNormAddr(a Addr) Addr {
 	return Addr{RegBase: r, Disp: a.Disp, Index: a.Index, Scale: a.Scale, Size: a.Size}
 }
 
-// exPinAddr spills scratch-held address components to a temp slot, yielding
-// a frame-stable address that survives arbitrary recursion. Pure frame
-// (RBP/RSP, no index) and clean Sym addresses pass through untouched.
+// exPinAddr materialises the ADDRESS of a into a temp slot and returns the
+// slot itself (a frame address that HOLDS a pointer). Callers must load the
+// pointer back before dereferencing. Always pinning keeps the contract
+// uniform: stable frame/Sym addresses otherwise passed through as the target
+// address, and a caller that reloads the "slot" would dereference the first
+// 8 bytes of the object (e.g. `caps[0] *= 2` treated caps[0] as a pointer).
 func (f *funcState) exPinAddr(a Addr) Addr {
-	stable := false
-	if a.Sym != "" {
-		stable = a.Disp == 0 && a.Index < 0
-	} else if a.RegBase == REG_RBP || a.RegBase == REG_RSP {
-		stable = a.Index < 0
-	}
-	if stable {
-		return a
-	}
 	r := f.scratchReg()
 	f.encLeaRegMem(r, a)
 	slot := f.tempSlot(8)
@@ -1541,7 +1577,7 @@ func (f *funcState) exArithUnary(op string, v SVal, n *ASTNode) SVal {
 		if op == "~" {
 			panic(unsupported("~ on float", n))
 		}
-		zero := f.scratchXMM()
+		zero := f.scratchXMMNot(m.Reg)
 		f.encSSE(0x66, 0x57, zero, zero) // xorpd: 0.0
 		var prefix byte = 0xF2
 		if m.Type.Size == 4 {
@@ -1661,7 +1697,7 @@ func (f *funcState) exIncr(op string, x *ASTNode, n *ASTNode) SVal {
 		if ty.Size == 4 {
 			prefix = 0xF3
 		}
-		nv := f.scratchXMM()
+		nv := f.scratchXMMNot(curReg)
 		f.encMovXMMReg(nv, curReg)
 		one := f.materialize(SVal{Kind: KConst, Type: ty, Imm: "1"})
 		if one.Kind != KXMM {
@@ -1736,19 +1772,55 @@ func (f *funcState) exAssignOp(baseop string, lhs, rhs *ASTNode, n *ASTNode) SVa
 	if exIsStructTy(ty, f.sp) || ty.Size > 8 {
 		panic(unsupported("compound assignment on aggregate", n))
 	}
-	a := f.exPinAddr(f.exNormAddr(f.addrOf(lhs)))
-	a.Size = ty.Size
-	cur := f.load(a, ty)
+	// Pin the address value in a frame slot, then reload it separately for
+	// the load and the store. exPinAddr returns the slot that HOLDS the
+	// pointer, not the target address; using it directly as the load/store
+	// address made `arr[i] op= v` update the pointer temporary instead of
+	// the element (so e.g. `caps[h] *= 2` never advanced, hanging the Bell
+	// scene-save buffer grow loop).
+	//
+	// Do NOT keep the pointer in a scratch register across exArith: `/` and
+	// `%` use fixed RAX/RDX, which may be the scratch we picked. Reloading
+	// from the stable frame slot after the arithmetic is both simpler and
+	// safe.
+	slot := f.exPinAddr(f.exNormAddr(f.addrOf(lhs)))
+	loadPtr := f.scratchReg()
+	f.encMovRegMem(loadPtr, slot, exPtrTy)
+	aLoad := Addr{RegBase: loadPtr, Disp: 0, Index: -1, Scale: 1, Size: ty.Size}
+	cur := f.load(aLoad, ty)
 	res := f.exArith(baseop, cur, r, n)
 	cv := f.spStmtMaybeConvert(res, ty)
-	return f.exAssignStore(a, cv, ty, n)
+	storePtr := f.scratchReg()
+	f.encMovRegMem(storePtr, slot, exPtrTy)
+	aStore := Addr{RegBase: storePtr, Disp: 0, Index: -1, Scale: 1, Size: ty.Size}
+	return f.exStoreConverted(aStore, cv, ty)
 }
 
 // exAssignStore converts, stores, and returns the stored value (reloaded for
 // scalars so `a = b = v` chains work; KMem for aggregates).
+//
+// A destination addressed through a register (array element, pointer/member
+// chain) must be pinned BEFORE the conversion: converting an int constant to
+// char/bool materialises it through the scratch dispenser, which can hand out
+// the same register the address lives in. That clobbered `px[idx] = 255` into
+// storing to address 255 (Bell's light2d texture builder). The pinned slot is
+// frame-stable, so the pointer is reloaded after conversion and used at once.
 func (f *funcState) exAssignStore(a Addr, v SVal, ty CType, n *ASTNode) SVal {
 	_ = n
-	cv := f.spStmtMaybeConvert(v, ty)
+	if len(addrRegs(a)) > 0 && ty.Size <= 8 {
+		slot := f.exPinAddr(a)
+		cv := f.spStmtMaybeConvert(v, ty)
+		ptr := f.scratchReg()
+		f.encMovRegMem(ptr, slot, exPtrTy)
+		dst := Addr{RegBase: ptr, Disp: 0, Index: -1, Scale: 1, Size: ty.Size}
+		return f.exStoreConverted(dst, cv, ty)
+	}
+	return f.exStoreConverted(a, f.spStmtMaybeConvert(v, ty), ty)
+}
+
+// exStoreConverted stores an already-converted value. It must not call the
+// converter again: the destination may be a freshly reloaded pointer.
+func (f *funcState) exStoreConverted(a Addr, cv SVal, ty CType) SVal {
 	dst := a
 	f.spStmtStore(dst, cv, ty)
 	if exIsStructTy(ty, f.sp) || ty.Size > 8 {
@@ -2046,6 +2118,22 @@ func exFnPtrRet(sp *SPass, spelling string) (CType, bool) {
 	return ctypeOf(ret, sp)
 }
 
+// libStructRetType maps raylib functions whose return type is a large struct
+// to the struct spelling used by ctypeOf. Functions in skipped headers need
+// this to get the SysV hidden sret pointer (and correct KMem result values).
+var libStructRetType = map[string]string{
+	"LoadTexture": "Texture2D", "LoadTextureFromImage": "Texture2D",
+	"LoadTextureCubemap": "Texture2D", "ReadTextureImage": "Image",
+	"LoadImage": "Image", "GenImageColor": "Image", "LoadImageFromMemory": "Image",
+	"LoadFont": "Font", "LoadFontEx": "Font", "GetFontDefault": "Font",
+	"LoadRenderTexture": "RenderTexture2D", "LoadModel": "Model",
+	"GetScreenToWorldRay": "Ray", "GetScreenToWorldRayEx": "Ray",
+	"GetRayCollisionSphere": "RayCollision", "GetRayCollisionBox": "RayCollision",
+	"GetRayCollisionModel": "RayCollision", "GetRayCollisionMesh": "RayCollision",
+	"GetRayCollisionTriangle": "RayCollision", "GetRayCollisionQuad": "RayCollision",
+	"LoadWave": "Wave", "LoadSound": "Sound", "LoadMusicStream": "Music",
+}
+
 // exCallRetType resolves a call's return type without emitting code.
 func (f *funcState) exCallRetType(n *ASTNode) (CType, bool) {
 	if n.Target == nil && n.Name != "" {
@@ -2059,6 +2147,15 @@ func (f *funcState) exCallRetType(n *ASTNode) (CType, bool) {
 		}
 		if libcFloatFuncs[n.Name] {
 			return exFloatTy, true
+		}
+		// raylib functions with large struct returns (headers skipped, so
+		// their signatures are not always in funcSigs). Without these,
+		// calls like ReadTextureImage() returned a bogus `long` and spass
+		// rejected the struct conversion.
+		if tyName, ok := libStructRetType[n.Name]; ok {
+			if ty, ok2 := ctypeOf(tyName, f.sp); ok2 {
+				return ty, true
+			}
 		}
 		return exLongTy, true
 	}
@@ -2144,7 +2241,79 @@ func exNormParams(sig *FunctionSignature) (fixed []string, ellipsis bool) {
 	return fixed, ellipsis
 }
 
+// exVaCall lowers stdarg varargs intrinsics (va_start/va_copy/va_end) to
+// the System V AMD64 register-save-area protocol. Returns handled=false
+// for ordinary calls. va_arg is unsupported (loud error, not a call).
+func (f *funcState) exVaCall(n *ASTNode) (bool, SVal) {
+	name := n.Name
+	for len(name) > 10 && name[:10] == "__builtin_" {
+		name = name[10:]
+	}
+	switch name {
+	case "va_start":
+		apNode := n.Children[0]
+		if apNode.Type != NodeIdentifier {
+			panic(unsupported("va_start: va_list must be a variable", apNode))
+		}
+		if !f.vaActive {
+			panic(unsupported("va_start without register save area", apNode))
+		}
+		apName := apNode.VarName
+		if apName == "" {
+			apName = apNode.Name
+		}
+		lv, ok := f.lookup(apName)
+		if !ok || lv.Global {
+			panic(unsupported("va_start: unknown va_list variable "+apName, apNode))
+		}
+		base := lv.Offset
+		f.encMovMemImm(Addr{RegBase: REG_RBP, Disp: base, Index: -1, Scale: 1, Size: 4}, itoaSp(f.vaGpOff), exIntTy)
+		f.encMovMemImm(Addr{RegBase: REG_RBP, Disp: base + 4, Index: -1, Scale: 1, Size: 4}, itoaSp(f.vaFpOff), exIntTy)
+		// overflow_arg_area = rbp + 16 + 8*stackParams.
+		r1 := f.scratchReg()
+		f.encLeaRegMem(r1, Addr{RegBase: REG_RBP, Disp: f.vaOverflowOff, Index: -1, Scale: 1, Size: 8})
+		f.encMovMemReg(Addr{RegBase: REG_RBP, Disp: base + 8, Index: -1, Scale: 1, Size: 8}, r1, exPtrTy)
+		// reg_save_area = address of save area.
+		r2 := f.scratchReg()
+		f.encLeaRegMem(r2, Addr{RegBase: REG_RBP, Disp: f.vaSaveOff, Index: -1, Scale: 1, Size: 8})
+		f.encMovMemReg(Addr{RegBase: REG_RBP, Disp: base + 16, Index: -1, Scale: 1, Size: 8}, r2, exPtrTy)
+		return true, SVal{Kind: KVoid}
+	case "va_copy":
+		dstNode := n.Children[0]
+		srcNode := n.Children[1]
+		addrOf := func(an *ASTNode) Addr {
+			if an.Type != NodeIdentifier {
+				panic(unsupported("va_copy: va_list operand must be a variable", an))
+			}
+			nm := an.VarName
+			if nm == "" {
+				nm = an.Name
+			}
+			lv, ok := f.lookup(nm)
+			if !ok || lv.Global {
+				panic(unsupported("va_copy: unknown va_list variable "+nm, an))
+			}
+			return Addr{RegBase: REG_RBP, Disp: lv.Offset, Index: -1, Scale: 1, Size: 24}
+		}
+		f.copyStruct(addrOf(dstNode), addrOf(srcNode), 24)
+		return true, SVal{Kind: KVoid}
+	case "va_end":
+		return true, SVal{Kind: KVoid}
+	case "va_arg":
+		panic(unsupported("va_arg is unsupported", n))
+	}
+	return false, SVal{}
+}
+
 func (f *funcState) exCall(n *ASTNode) SVal {
+	// Varargs intrinsics: lower to the System V register-save-area
+	// protocol (C prototypes va_start/va_copy/va_end are macros over
+	// __builtin_*; emitting them as calls jumps to address 0).
+	if n.Name != "" {
+		if handled, v := f.exVaCall(n); handled {
+			return v
+		}
+	}
 	// Indirect through an explicit target expression.
 	if n.Target != nil {
 		return f.exCallIndirect(n.Target, n.Children, n)
@@ -2181,6 +2350,12 @@ func (f *funcState) exCall(n *ASTNode) SVal {
 			retTy = exDoubleTy
 		case libcFloatFuncs[name]:
 			retTy = exFloatTy
+		case libStructRetType[name] != "":
+			if ty, ok := ctypeOf(libStructRetType[name], f.sp); ok {
+				retTy = ty
+			} else {
+				retTy = exLongTy
+			}
 		default:
 			retTy = exLongTy
 		}
@@ -2206,7 +2381,7 @@ func (f *funcState) exCall(n *ASTNode) SVal {
 		sretBuf = &slot
 	}
 	ret := f.emitCall(target, isVarArg, nFloat, args, retTy, sretBuf)
-	return f.exCollectCall(ret, retTy, n, sigKnown)
+	return f.exCollectCall(ret, retTy, n, sigKnown, f.exIsInternalCall(name, false))
 }
 
 // exCallIndirect evaluates args, then the target (late, so its register is
@@ -2252,7 +2427,7 @@ func (f *funcState) exIsInternalCall(name string, indirect bool) bool {
 }
 
 func (f *funcState) exCallArgs(argNodes []*ASTNode, name string, fixed []string, sigKnown bool, indirect bool) []SVal {
-	var args []SVal
+	args := make([]SVal, 0, len(argNodes))
 	for i, an := range argNodes {
 		v := f.genRVal(an)
 		if sigKnown && i < len(fixed) {
@@ -2276,11 +2451,31 @@ func (f *funcState) exCallArgs(argNodes []*ASTNode, name string, fixed []string,
 			}
 		}
 		if exIsStructVal(f.sp, v) {
-			// Large structs (>16B) on internal calls travel by pointer
-			// (sea ABI, mirroring the default backend); externals go
-			// by value (chunked; full SysV stack copy is a noted gap).
-			if v.Type.Size > 16 && f.exIsInternalCall(name, indirect) {
+			// va_list crosses to externals BY ADDRESS: glibc defines
+			// va_list as an array type that decays to a pointer, so
+			// vsnprintf etc. expect a pointer even though our va_list
+			// is the 24-byte struct value.
+			if v.Type.Name == "struct __va_list_tag" {
 				args = append(args, f.exStructAddr(v))
+				continue
+			}
+			// Large structs (>16B) on internal calls travel by pointer
+			// (sea ABI, mirroring the default backend). Externals use
+			// the System V MEMORY class: byte copy to the outgoing
+			// stack area (register chunking is wrong above two
+			// eightbytes and miscompiled BeginTextureMode).
+			if v.Type.Size > 16 {
+				if f.exIsInternalCall(name, indirect) {
+					args = append(args, f.exStructAddr(v))
+				} else {
+					// External MEMORY-class struct: copy it to a stable
+					// frame temp NOW. Deferring the source address left a
+					// register-based address live across later argument
+					// evaluation; WHITE/colours clobbered it and
+					// DrawTexturePro read the struct through 0xff
+					// (Bell light2d blit).
+					args = append(args, f.exStructArgCopy(v))
+				}
 				continue
 			}
 			args = append(args, f.exStructChunks(v)...)
@@ -2302,6 +2497,17 @@ func (f *funcState) exStructAddr(v SVal) SVal {
 	r := f.scratchReg()
 	f.encLeaRegMem(r, a)
 	return f.exSpill(SVal{Kind: KReg, Type: CType{Name: "void*", Size: 8, IsPtr: true}, Reg: r})
+}
+
+// exStructArgCopy copies a large struct argument into a frame temp so later
+// argument evaluation cannot invalidate the source address. The copy is
+// performed immediately; spStmtCopy reserves the source base registers while
+// it runs. Returns the KMemStruct emitCall consumes later.
+func (f *funcState) exStructArgCopy(v SVal) SVal {
+	slot := f.tempSlot(v.Type.Size)
+	slot.Size = v.Type.Size
+	f.spStmtCopy(slot, v.Mem, v.Type.Size)
+	return SVal{Kind: KMemStruct, Type: v.Type, Mem: slot}
 }
 
 // exStructChunks splits a KMem struct value into 8-byte integer chunks for
@@ -2359,7 +2565,7 @@ func (f *funcState) exStructChunks(v SVal) []SVal {
 
 // exCollectCall canonicalizes call results: small structs to KMem slots,
 // 9-16-byte TU structs to rax+rdx KMem slots, narrow ints in RAX.
-func (f *funcState) exCollectCall(ret SVal, retTy CType, n *ASTNode, sigKnown bool) SVal {
+func (f *funcState) exCollectCall(ret SVal, retTy CType, n *ASTNode, sigKnown, internal bool) SVal {
 	_ = n
 	if retTy.IsVoid {
 		return SVal{Kind: KVoid}
@@ -2369,21 +2575,58 @@ func (f *funcState) exCollectCall(ret SVal, retTy CType, n *ASTNode, sigKnown bo
 		return ret
 	}
 	if sigKnown && exIsStructTy(retTy, f.sp) {
-		if retTy.Size > 8 {
-			// 9-16 bytes: high half still in RDX (callee put rax+rdx).
-			slot := f.tempSlot(16)
+		// Sea's own internal ABI returns 9-16 bytes in RAX+RDX. External
+		// (SysV) calls classify each eightbyte independently: float-only
+		// chunks arrive in XMM0/XMM1. Box2D's b2Vec2/b2Rot are two floats
+		// (SSE class); reading RAX produced NaN physics positions.
+		if internal {
+			if retTy.Size > 8 {
+				slot := f.tempSlot(16)
+				slot.Size = 8
+				loTy := CType{Name: "long", Size: 8, Signed: true}
+				f.store(slot, SVal{Kind: KReg, Type: loTy, Reg: REG_RAX})
+				hi := slot
+				hi.Disp += 8
+				f.store(hi, SVal{Kind: KReg, Type: loTy, Reg: REG_RDX})
+				slot.Size = 16
+				return SVal{Kind: KMem, Type: retTy, Mem: slot}
+			}
+			slot := f.tempSlot(8)
 			slot.Size = 8
-			loTy := CType{Name: "long", Size: 8, Signed: true}
-			f.store(slot, SVal{Kind: KReg, Type: loTy, Reg: REG_RAX})
-			hi := slot
-			hi.Disp += 8
-			f.store(hi, SVal{Kind: KReg, Type: loTy, Reg: REG_RDX})
-			slot.Size = 16
+			f.store(slot, ret)
+			slot.Size = retTy.Size
 			return SVal{Kind: KMem, Type: retTy, Mem: slot}
 		}
-		slot := f.tempSlot(8)
-		slot.Size = 8
-		f.store(slot, ret)
+		classes := spChunkClasses(f.sp, retTy.Name)
+		slot := f.tempSlot(16)
+		intIdx, sseIdx := 0, 0
+		intRegs := []int{REG_RAX, REG_RDX}
+		for off := 0; off < retTy.Size; off += 8 {
+			chunk := 8
+			if retTy.Size-off < chunk {
+				chunk = retTy.Size - off
+			}
+			cls := "int"
+			if ci := off / 8; classes != nil && ci < len(classes) {
+				cls = classes[ci]
+			}
+			dst := slot
+			dst.Disp += off
+			dst.Size = chunk
+			if cls == "sse" {
+				if sseIdx > 1 {
+					sseIdx = 1
+				}
+				f.store(dst, SVal{Kind: KXMM, Type: exDoubleTy, Reg: sseIdx})
+				sseIdx++
+			} else {
+				if intIdx > 1 {
+					intIdx = 1
+				}
+				f.store(dst, SVal{Kind: KReg, Type: exLongTy, Reg: intRegs[intIdx]})
+				intIdx++
+			}
+		}
 		slot.Size = retTy.Size
 		return SVal{Kind: KMem, Type: retTy, Mem: slot}
 	}

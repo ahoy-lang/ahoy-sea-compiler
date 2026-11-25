@@ -1219,10 +1219,26 @@ func (ce *CodeEmitter) emitInstruction(instr *IRInstruction) {
 				ce.output.WriteString(leaDst)
 				ce.output.WriteString("\n")
 			}
-		} else {
-			// Fallback
-			ce.output.WriteString("    leaq ")
+		} else if src1.Type == "reg" || src1.Type == "freg" {
+			// Post-RA temps become "reg": the source already holds an
+			// address/value in a register, so copy it (leaq %reg is
+			// illegal: lea needs a memory operand).
+			ce.output.WriteString("    movq ")
 			ce.output.WriteString(ce.formatOperand(src1))
+			ce.output.WriteString(", ")
+			ce.output.WriteString(leaDst)
+			ce.output.WriteString("\n")
+		} else {
+			// Fallback: lea needs a memory operand. A bare register
+			// (post-RA temp, or a "ptr" that formatted to one) must
+			// use mov, not lea.
+			srcStr := ce.formatOperand(src1)
+			if len(srcStr) > 0 && srcStr[0] == '%' {
+				ce.output.WriteString("    movq ")
+			} else {
+				ce.output.WriteString("    leaq ")
+			}
+			ce.output.WriteString(srcStr)
 			ce.output.WriteString(", ")
 			ce.output.WriteString(leaDst)
 			ce.output.WriteString("\n")
@@ -2106,6 +2122,24 @@ func (ce *CodeEmitter) emitComparison(setcc string, dst, src1, src2 *Operand) {
 	if floatOperand(src1) || floatOperand(src2) {
 		ce.emitFloatCompare(setcc, dst, src1, src2)
 		return
+	}
+	// C usual arithmetic conversions: if either integer side is unsigned,
+	// the comparison is unsigned. The x86 flags only differ in the cc
+	// (seta/setae/setb/setbe vs setg/setge/setl/setle); cmpq/cmpl are the
+	// same opcodes. Without this, `cap > SIZE_MAX-ish-limit` (size_t)
+	// miscompiled as signed and aborted at startup (gridstone arena
+	// overflow check). sete/setne are identical for both domains.
+	if isUnsignedPrefix(src1.DataType) || isUnsignedPrefix(src2.DataType) {
+		switch setcc {
+		case "setl":
+			setcc = "setb"
+		case "setle":
+			setcc = "setbe"
+		case "setg":
+			setcc = "seta"
+		case "setge":
+			setcc = "setae"
+		}
 	}
 	// 32-bit signed comparison uses cmpl (examines low 32 only, so
 	// zero-extended upper garbage from movl loads is ignored). cmpq
@@ -4119,6 +4153,15 @@ func escapeString(s string) string {
 	s = strings.ReplaceAll(s, "\\\\t", "\\t")
 	s = strings.ReplaceAll(s, "\\\\r", "\\r")
 	s = strings.ReplaceAll(s, "\\\\0", "\\0")
+	// Vertical-tab and form-feed (and bell/backspace) were missing:
+	// without these, " \t\n\v\f\r" became " \t\n\\v\\f\r" (8 bytes
+	// containing literal 'v'/'f'), making nsvg__isspace('v') true and
+	// truncating the <svg> tag to <s> (w=0 h=0, then SIGSEGV on bad
+	// attr). GAS understands \v \f \a \b like C does.
+	s = strings.ReplaceAll(s, "\\\\v", "\\v")
+	s = strings.ReplaceAll(s, "\\\\f", "\\f")
+	s = strings.ReplaceAll(s, "\\\\a", "\\a")
+	s = strings.ReplaceAll(s, "\\\\b", "\\b")
 	return s
 }
 

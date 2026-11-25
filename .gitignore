@@ -1,1 +1,9 @@
 *assets
+
+# frozen test snapshot (outside repo, keep it that way)
+../ahoy-lang-snapshot/
+
+# build/profiling artifacts (regenerated)
+output/
+a.out
+gmon.out

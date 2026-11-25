@@ -2,10 +2,13 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
 )
 
-type TokenType int
+type TokenType int32
 
 const (
 	EOF TokenType = iota
@@ -13,7 +16,7 @@ const (
 	NUMBER
 	STRING
 	CHAR
-	
+
 	// Keywords
 	INT
 	VOID
@@ -43,7 +46,7 @@ const (
 	DEFAULT
 	SIZEOF
 	GOTO
-	
+
 	// Operators
 	PLUS
 	MINUS
@@ -81,7 +84,7 @@ const (
 	ARROW
 	DOT
 	QUESTION
-	
+
 	// Delimiters
 	LPAREN
 	RPAREN
@@ -92,7 +95,7 @@ const (
 	SEMICOLON
 	COMMA
 	COLON
-	
+
 	// Preprocessor
 	INCLUDE
 	DEFINE
@@ -101,10 +104,12 @@ const (
 
 // Token is 24 bytes (down from 32): Column was write-only. Every byte
 // counts at ~3M tokens per large TU (slice growth + GC scanning).
+// Field order matters: the string first, then the two 32-bit fields, keeps
+// Token at 24 bytes (string, TokenType, Line); Type-first pads to 32.
 type Token struct {
-	Type   TokenType
 	Lexeme string
-	Line   int
+	Type   TokenType
+	Line   int32
 }
 
 type Lexer struct {
@@ -120,6 +125,70 @@ func NewLexer(source string) *Lexer {
 		pos:    0,
 		line:   1,
 	}
+}
+
+func lookupKeyword(lexeme string) (TokenType, bool) {
+	// Switch is faster than the old map[string]TokenType hash per
+	// identifier (~400k lookups on the bell TU) and has no read-lock.
+	switch lexeme {
+	case "int":
+		return INT, true
+	case "void":
+		return VOID, true
+	case "char":
+		return CHAR_KW, true
+	case "float":
+		return FLOAT, true
+	case "double":
+		return DOUBLE, true
+	case "unsigned":
+		return UNSIGNED, true
+	case "signed":
+		return SIGNED, true
+	case "long":
+		return LONG, true
+	case "short":
+		return SHORT, true
+	case "struct":
+		return STRUCT, true
+	case "union":
+		return UNION, true
+	case "typedef":
+		return TYPEDEF, true
+	case "enum":
+		return ENUM, true
+	case "const":
+		return CONST, true
+	case "static":
+		return STATIC, true
+	case "if":
+		return IF, true
+	case "else":
+		return ELSE, true
+	case "while":
+		return WHILE, true
+	case "do":
+		return DO, true
+	case "for":
+		return FOR, true
+	case "return":
+		return RETURN, true
+	case "break":
+		return BREAK, true
+	case "continue":
+		return CONTINUE, true
+	case "switch":
+		return SWITCH, true
+	case "case":
+		return CASE, true
+	case "default":
+		return DEFAULT, true
+	case "sizeof":
+		return SIZEOF, true
+	case "goto":
+		return GOTO, true
+	}
+	return 0, false
 }
 
 var keywords = map[string]TokenType{
@@ -243,9 +312,9 @@ func (l *Lexer) NextToken() Token {
 	ch := l.current()
 
 	if ch == 0 {
-		return Token{Type: EOF, Line: l.line}
+		return Token{Type: EOF, Line: int32(l.line)}
 	}
-	
+
 	// Preprocessor directives
 	if ch == '#' {
 		src := l.source
@@ -256,9 +325,9 @@ func (l *Lexer) NextToken() Token {
 		}
 		l.pos = pos
 		directiveLine := src[start:pos]
-		return Token{Type: HASH, Lexeme: directiveLine, Line: startLine}
+		return Token{Type: HASH, Lexeme: directiveLine, Line: int32(startLine)}
 	}
-	
+
 	// Identifiers and keywords (direct scan: no per-byte method calls,
 	// no line/column branches — identifiers never span lines).
 	if isIdentStart(ch) {
@@ -270,13 +339,13 @@ func (l *Lexer) NextToken() Token {
 		}
 		l.pos = pos
 		lexeme := src[start:pos]
-		
-		if tokenType, ok := keywords[lexeme]; ok {
-			return Token{Type: tokenType, Lexeme: lexeme, Line: startLine}
+
+		if tokenType, ok := lookupKeyword(lexeme); ok {
+			return Token{Type: tokenType, Lexeme: lexeme, Line: int32(startLine)}
 		}
-		return Token{Type: IDENTIFIER, Lexeme: lexeme, Line: startLine}
+		return Token{Type: IDENTIFIER, Lexeme: lexeme, Line: int32(startLine)}
 	}
-	
+
 	// Numbers
 	if ch >= '0' && ch <= '9' {
 		src := l.source
@@ -321,9 +390,9 @@ func (l *Lexer) NextToken() Token {
 				break
 			}
 		}
-		return Token{Type: NUMBER, Lexeme: l.source[start:l.pos], Line: startLine}
+		return Token{Type: NUMBER, Lexeme: l.source[start:l.pos], Line: int32(startLine)}
 	}
-	
+
 	// Strings
 	if ch == '"' {
 		src := l.source
@@ -348,9 +417,9 @@ func (l *Lexer) NextToken() Token {
 			pos++ // closing "
 		}
 		l.pos = pos
-		return Token{Type: STRING, Lexeme: lexeme, Line: startLine}
+		return Token{Type: STRING, Lexeme: lexeme, Line: int32(startLine)}
 	}
-	
+
 	// Character literals
 	if ch == '\'' {
 		l.advance()
@@ -361,165 +430,261 @@ func (l *Lexer) NextToken() Token {
 		l.advance()
 		lexeme := l.source[start:l.pos]
 		l.advance() // closing '
-		return Token{Type: CHAR, Lexeme: lexeme, Line: startLine}
+		return Token{Type: CHAR, Lexeme: lexeme, Line: int32(startLine)}
 	}
-	
+
 	// Two-character operators
 	l.advance()
 	switch ch {
 	case '+':
 		if l.current() == '+' {
 			l.advance()
-			return Token{Type: INC, Lexeme: "++", Line: startLine}
+			return Token{Type: INC, Lexeme: "++", Line: int32(startLine)}
 		}
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: PLUSASSIGN, Lexeme: "+=", Line: startLine}
+			return Token{Type: PLUSASSIGN, Lexeme: "+=", Line: int32(startLine)}
 		}
-		return Token{Type: PLUS, Lexeme: "+", Line: startLine}
+		return Token{Type: PLUS, Lexeme: "+", Line: int32(startLine)}
 	case '-':
 		if l.current() == '-' {
 			l.advance()
-			return Token{Type: DEC, Lexeme: "--", Line: startLine}
+			return Token{Type: DEC, Lexeme: "--", Line: int32(startLine)}
 		}
 		if l.current() == '>' {
 			l.advance()
-			return Token{Type: ARROW, Lexeme: "->", Line: startLine}
+			return Token{Type: ARROW, Lexeme: "->", Line: int32(startLine)}
 		}
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: MINUSASSIGN, Lexeme: "-=", Line: startLine}
+			return Token{Type: MINUSASSIGN, Lexeme: "-=", Line: int32(startLine)}
 		}
-		return Token{Type: MINUS, Lexeme: "-", Line: startLine}
+		return Token{Type: MINUS, Lexeme: "-", Line: int32(startLine)}
 	case '*':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: STARASSIGN, Lexeme: "*=", Line: startLine}
+			return Token{Type: STARASSIGN, Lexeme: "*=", Line: int32(startLine)}
 		}
-		return Token{Type: STAR, Lexeme: "*", Line: startLine}
+		return Token{Type: STAR, Lexeme: "*", Line: int32(startLine)}
 	case '/':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: SLASHASSIGN, Lexeme: "/=", Line: startLine}
+			return Token{Type: SLASHASSIGN, Lexeme: "/=", Line: int32(startLine)}
 		}
-		return Token{Type: SLASH, Lexeme: "/", Line: startLine}
+		return Token{Type: SLASH, Lexeme: "/", Line: int32(startLine)}
 	case '%':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: PERCENTASSIGN, Lexeme: "%=", Line: startLine}
+			return Token{Type: PERCENTASSIGN, Lexeme: "%=", Line: int32(startLine)}
 		}
-		return Token{Type: PERCENT, Lexeme: "%", Line: startLine}
+		return Token{Type: PERCENT, Lexeme: "%", Line: int32(startLine)}
 	case '=':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: EQ, Lexeme: "==", Line: startLine}
+			return Token{Type: EQ, Lexeme: "==", Line: int32(startLine)}
 		}
-		return Token{Type: ASSIGN, Lexeme: "=", Line: startLine}
+		return Token{Type: ASSIGN, Lexeme: "=", Line: int32(startLine)}
 	case '!':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: NE, Lexeme: "!=", Line: startLine}
+			return Token{Type: NE, Lexeme: "!=", Line: int32(startLine)}
 		}
-		return Token{Type: LNOT, Lexeme: "!", Line: startLine}
+		return Token{Type: LNOT, Lexeme: "!", Line: int32(startLine)}
 	case '<':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: LE, Lexeme: "<=", Line: startLine}
+			return Token{Type: LE, Lexeme: "<=", Line: int32(startLine)}
 		}
 		if l.current() == '<' {
 			l.advance()
 			if l.current() == '=' {
 				l.advance()
-				return Token{Type: LSHIFTASSIGN, Lexeme: "<<=", Line: startLine}
+				return Token{Type: LSHIFTASSIGN, Lexeme: "<<=", Line: int32(startLine)}
 			}
-			return Token{Type: LSHIFT, Lexeme: "<<", Line: startLine}
+			return Token{Type: LSHIFT, Lexeme: "<<", Line: int32(startLine)}
 		}
-		return Token{Type: LT, Lexeme: "<", Line: startLine}
+		return Token{Type: LT, Lexeme: "<", Line: int32(startLine)}
 	case '>':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: GE, Lexeme: ">=", Line: startLine}
+			return Token{Type: GE, Lexeme: ">=", Line: int32(startLine)}
 		}
 		if l.current() == '>' {
 			l.advance()
 			if l.current() == '=' {
 				l.advance()
-				return Token{Type: RSHIFTASSIGN, Lexeme: ">>=", Line: startLine}
+				return Token{Type: RSHIFTASSIGN, Lexeme: ">>=", Line: int32(startLine)}
 			}
-			return Token{Type: RSHIFT, Lexeme: ">>", Line: startLine}
+			return Token{Type: RSHIFT, Lexeme: ">>", Line: int32(startLine)}
 		}
-		return Token{Type: GT, Lexeme: ">", Line: startLine}
+		return Token{Type: GT, Lexeme: ">", Line: int32(startLine)}
 	case '&':
 		if l.current() == '&' {
 			l.advance()
-			return Token{Type: LAND, Lexeme: "&&", Line: startLine}
+			return Token{Type: LAND, Lexeme: "&&", Line: int32(startLine)}
 		}
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: BANDASSIGN, Lexeme: "&=", Line: startLine}
+			return Token{Type: BANDASSIGN, Lexeme: "&=", Line: int32(startLine)}
 		}
-		return Token{Type: BAND, Lexeme: "&", Line: startLine}
+		return Token{Type: BAND, Lexeme: "&", Line: int32(startLine)}
 	case '|':
 		if l.current() == '|' {
 			l.advance()
-			return Token{Type: LOR, Lexeme: "||", Line: startLine}
+			return Token{Type: LOR, Lexeme: "||", Line: int32(startLine)}
 		}
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: BORASSIGN, Lexeme: "|=", Line: startLine}
+			return Token{Type: BORASSIGN, Lexeme: "|=", Line: int32(startLine)}
 		}
-		return Token{Type: BOR, Lexeme: "|", Line: startLine}
+		return Token{Type: BOR, Lexeme: "|", Line: int32(startLine)}
 	case '^':
 		if l.current() == '=' {
 			l.advance()
-			return Token{Type: BXORASSIGN, Lexeme: "^=", Line: startLine}
+			return Token{Type: BXORASSIGN, Lexeme: "^=", Line: int32(startLine)}
 		}
-		return Token{Type: BXOR, Lexeme: "^", Line: startLine}
+		return Token{Type: BXOR, Lexeme: "^", Line: int32(startLine)}
 	case '~':
-		return Token{Type: BNOT, Lexeme: "~", Line: startLine}
+		return Token{Type: BNOT, Lexeme: "~", Line: int32(startLine)}
 	case '.':
-		return Token{Type: DOT, Lexeme: ".", Line: startLine}
+		return Token{Type: DOT, Lexeme: ".", Line: int32(startLine)}
 	case '?':
-		return Token{Type: QUESTION, Lexeme: "?", Line: startLine}
+		return Token{Type: QUESTION, Lexeme: "?", Line: int32(startLine)}
 	case '(':
-		return Token{Type: LPAREN, Lexeme: "(", Line: startLine}
+		return Token{Type: LPAREN, Lexeme: "(", Line: int32(startLine)}
 	case ')':
-		return Token{Type: RPAREN, Lexeme: ")", Line: startLine}
+		return Token{Type: RPAREN, Lexeme: ")", Line: int32(startLine)}
 	case '{':
-		return Token{Type: LBRACE, Lexeme: "{", Line: startLine}
+		return Token{Type: LBRACE, Lexeme: "{", Line: int32(startLine)}
 	case '}':
-		return Token{Type: RBRACE, Lexeme: "}", Line: startLine}
+		return Token{Type: RBRACE, Lexeme: "}", Line: int32(startLine)}
 	case '[':
-		return Token{Type: LBRACKET, Lexeme: "[", Line: startLine}
+		return Token{Type: LBRACKET, Lexeme: "[", Line: int32(startLine)}
 	case ']':
-		return Token{Type: RBRACKET, Lexeme: "]", Line: startLine}
+		return Token{Type: RBRACKET, Lexeme: "]", Line: int32(startLine)}
 	case ';':
-		return Token{Type: SEMICOLON, Lexeme: ";", Line: startLine}
+		return Token{Type: SEMICOLON, Lexeme: ";", Line: int32(startLine)}
 	case ',':
-		return Token{Type: COMMA, Lexeme: ",", Line: startLine}
+		return Token{Type: COMMA, Lexeme: ",", Line: int32(startLine)}
 	case ':':
-		return Token{Type: COLON, Lexeme: ":", Line: startLine}
+		return Token{Type: COLON, Lexeme: ":", Line: int32(startLine)}
 	}
-	
-	return Token{Type: EOF, Lexeme: string(ch), Line: startLine}
+
+	return Token{Type: EOF, Lexeme: string(ch), Line: int32(startLine)}
 }
 
+// AllTokens lexes the (already preprocessed) translation unit. Large TUs
+// are split at newline boundaries and lexed on all cores: comments and
+// backslash continuations are gone by this point, and a raw newline can
+// never occur inside a C string/char literal, so a line boundary is a
+// safe token boundary.
 func (l *Lexer) AllTokens() []Token {
+	if len(l.source) >= (1<<20) && runtime.GOMAXPROCS(0) > 1 && os.Getenv("SEA_LEX_PARALLEL") != "0" {
+		return allTokensParallel(l.source)
+	}
+	return l.allTokensSerial()
+}
+
+func allTokensParallel(source string) []Token {
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 16 {
+		workers = 16 // 2.5M tokens: more workers just copies more slices
+	}
+	const chunkMin = 512 << 10
+	if workers < 2 || len(source) < chunkMin*2 {
+		return NewLexer(source).allTokensSerial()
+	}
+	target := len(source) / workers
+	if target < chunkMin {
+		target = chunkMin
+		workers = len(source) / target
+		if workers < 2 {
+			return NewLexer(source).allTokensSerial()
+		}
+	}
+	type lexChunk struct{ start, end, line int }
+	chunks := make([]lexChunk, 0, workers+1)
+	pos, line := 0, 1
+	for pos < len(source) && len(chunks) < workers {
+		end := pos + target
+		if end >= len(source) {
+			end = len(source)
+		} else if i := strings.IndexByte(source[end:], '\n'); i >= 0 {
+			end += i + 1
+		} else {
+			end = len(source)
+		}
+		chunks = append(chunks, lexChunk{pos, end, line})
+		line += strings.Count(source[pos:end], "\n")
+		pos = end
+	}
+	if pos < len(source) {
+		chunks = append(chunks, lexChunk{pos, len(source), line})
+		line += strings.Count(source[pos:], "\n")
+	}
+	results := make([][]Token, len(chunks))
+	var wg sync.WaitGroup
+	for i := range chunks {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := chunks[i]
+			lx := NewLexer(source[c.start:c.end])
+			lx.line = c.line
+			toks := lx.allTokensSerial()
+			// Each chunk emits an EOF terminator; keep only the final one.
+			if n := len(toks); n > 0 && toks[n-1].Type == EOF {
+				toks = toks[:n-1]
+			}
+			results[i] = toks
+		}(i)
+	}
+	wg.Wait()
+	total := 0
+	for _, r := range results {
+		total += len(r)
+	}
+	if total > 8000000 {
+		total = 8000000
+	}
+	out := make([]Token, 0, total+1)
+	for _, r := range results {
+		remain := total - len(out)
+		if remain <= 0 {
+			break
+		}
+		if len(r) > remain {
+			r = r[:remain]
+		}
+		out = append(out, r...)
+	}
+	out = append(out, Token{Type: EOF, Lexeme: "", Line: int32(line)})
+	return out
+}
+
+func (l *Lexer) allTokensSerial() []Token {
 	// Preallocate: dense generated code runs ~1 token per 3 bytes;
-	// under-reserving regrew ~150MB of token copies on large TUs, while
-	// Token is now 24 bytes so over-reserving is cheap (cap only).
-	tokens := make([]Token, 0, len(l.source)/3)
+	// real TUs (headers + long lines) run ~1 per 8-10 (bell unity 13MB
+	// -> 2M tokens). len/3 over-reserves 2-3x on large TUs (103MB memset
+	// for unity); len/4 is the sweet spot (dense still grows once, large
+	// saves 25MB zeroing + GC). Cap keeps pathological inputs bounded.
+	want := len(l.source) / 4
+	if want > 8000000 {
+		want = 8000000
+	}
+	tokens := make([]Token, 0, want)
 	// Safety cap against a runaway lexer. Bell's generated TU is ~1.8M
 	// tokens, so keep plenty of headroom (2M used to truncate the stream
 	// deep inside a function, yielding a bogus "expected }" parse error
-	// at a fake EOF).
-	maxTokens := 32000000
+	// at a fake EOF). 8M tokens (~192MB) is the hard ceiling: beyond it
+	// we fail fast instead of growing toward 40GB.
+	maxTokens := 8000000
 	for {
 		tok := l.NextToken()
 		if tok.Type == EOF {
 			if tok.Lexeme == "" {
 				tokens = append(tokens, tok) // keep terminator: parser needs it
-				break // real end of input
+				break                        // real end of input
 			}
 			// Unknown byte (the old code ended the whole translation
 			// unit here, silently dropping everything after). Skip it.
@@ -529,7 +694,7 @@ func (l *Lexer) AllTokens() []Token {
 		tokens = append(tokens, tok)
 		if len(tokens) > maxTokens {
 			// Add EOF and break
-			tokens = append(tokens, Token{Type: EOF, Lexeme: "", Line: l.line})
+			tokens = append(tokens, Token{Type: EOF, Lexeme: "", Line: int32(l.line)})
 			break
 		}
 	}

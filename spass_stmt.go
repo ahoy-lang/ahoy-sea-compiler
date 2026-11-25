@@ -25,6 +25,15 @@ func (f *funcState) genStmt(n *ASTNode) error {
 	}
 	switch n.Type {
 	case NodeBlock:
+		// Block-scoped shadowing: a nested `int r` must not permanently
+		// replace an outer `Renderer r` in f.locals. Save the immediate
+		// declarations' previous bindings and restore them on exit.
+		// NoScope marks synthetic multi-declarator groups (`float a, b;`):
+		// those are not C scopes, so their names must stay visible after it.
+		if !n.NoScope {
+			restore := f.pushBlockLocals(n)
+			defer restore()
+		}
 		for _, st := range n.Children {
 			if err := f.genStmt(st); err != nil {
 				return err
@@ -91,12 +100,84 @@ func (f *funcState) genStmt(n *ASTNode) error {
 // Declarations
 // ---------------------------------------------------------------------------
 
+// savedLocal is one block-scoped binding snapshot.
+type savedLocal struct {
+	name   string
+	lv     *LocalVar
+	had    bool
+	arr    memArrDecl
+	hadArr bool
+}
+
+// pushForInitLocals scopes a for-loop initializer's declarations.
+func (f *funcState) pushForInitLocals(init *ASTNode) func() {
+	if init == nil {
+		return func() {}
+	}
+	switch init.Type {
+	case NodeVarDecl:
+		return f.pushBlockLocals(&ASTNode{Children: []*ASTNode{init}})
+	case NodeBlock:
+		return f.pushBlockLocals(init)
+	}
+	return func() {}
+}
+
+// pushBlockLocals saves the bindings of a block's immediate declarations so
+// they can be restored on exit. Without this, `{ int r; ... }` inside a
+// function that already has `Renderer r` leaves f.locals["r"] pointing at
+// the inner int; a later r.close() then calls through a garbage function
+// pointer (Bell 2D shutdown crash).
+func (f *funcState) pushBlockLocals(n *ASTNode) func() {
+	var saved []savedLocal
+	var collect func(st *ASTNode)
+	collect = func(st *ASTNode) {
+		if st == nil {
+			return
+		}
+		if st.Type == NodeVarDecl {
+			if st.VarName == "" {
+				return
+			}
+			lv, had := f.locals[st.VarName]
+			arr, hadArr := memLookupArray(f, st.VarName)
+			saved = append(saved, savedLocal{name: st.VarName, lv: lv, had: had, arr: arr, hadArr: hadArr})
+			return
+		}
+		// Multi-declarator groups (`float r = .., s = ..;`) are NoScope
+		// Blocks whose names belong to the enclosing scope, but they still
+		// may shadow an outer binding that must be restored here.
+		if st.Type == NodeBlock && st.NoScope {
+			for _, c := range st.Children {
+				collect(c)
+			}
+		}
+	}
+	for _, st := range n.Children {
+		collect(st)
+	}
+	return func() {
+		for _, s := range saved {
+			if s.had {
+				f.locals[s.name] = s.lv
+			} else {
+				delete(f.locals, s.name)
+			}
+			if s.hadArr {
+				if f.arrays == nil {
+					f.arrays = make(map[string]memArrDecl)
+				}
+				f.arrays[s.name] = s.arr
+			} else {
+				memForgetArray(f, s.name)
+			}
+		}
+	}
+}
+
 // spStmtVarDecl handles a function-scope variable declaration. Frame slots
-// are unique per declare() call (no slot reuse), so shadowing simply
-// rebinds the name in f.locals — the outer binding is lost after the inner
-// scope ends. This matches the default backend (localVars map, no
-// save/restore on block exit); nested shadowing is a known limitation in
-// both backends.
+// are unique per declare() call (no slot reuse). Shadowing is restored by
+// the enclosing block's pushBlockLocals snapshot.
 func (f *funcState) spStmtVarDecl(n *ASTNode) error {
 	if n.IsGlobal {
 		return unsupported("global declaration inside function", n)
@@ -104,6 +185,36 @@ func (f *funcState) spStmtVarDecl(n *ASTNode) error {
 	ty, ok := ctypeOf(n.DataType, f.sp)
 	if !ok {
 		return unsupported("unknown type "+n.DataType, n)
+	}
+	// C function-static locals live in .bss/.data, not on the frame, so
+	// their address and value survive the call. Ahoy's generated getter
+	// getters rely on this: `static AhoyArray* a;` plus a one-shot guard,
+	// where a frame slot silently recreates an empty array on every call.
+	// Place the declaration through the normal global-initializer path
+	// under a per-function mangled name and register it as a symbol-based
+	// LocalVar (the same representation file-scope statics use).
+	isStatic := strings.HasPrefix(strings.TrimSpace(n.DataType), "static ")
+	if isStatic {
+		mangled, ok := f.sp.staticLocalSyms[f.name+"\x00"+n.VarName]
+		if !ok {
+			return unsupported("unregistered static local "+n.VarName, n)
+		}
+		f.locals[n.VarName] = &LocalVar{
+			Name: n.VarName, Type: ty, Global: true, Sym: mangled,
+		}
+		// Arrays need their dims recorded for indexed addressing even
+		// though the storage is symbol-based. The global entry was built
+		// in genTU's sequential pass (read-only here).
+		if g := f.sp.globals[mangled]; g != nil &&
+			(g.ArraySize > 0 || len(g.Dims) > 0 || g.Size > max(ty.Size, 1)) {
+			dims := g.Dims
+			if len(dims) == 0 || (len(dims) == 1 && dims[0] == 0) {
+				dims = []int{g.Size / max(ty.Size, 1)}
+			}
+			MemNoteArray(f, n.VarName, ty, dims)
+		}
+		f.spillAll()
+		return nil
 	}
 	// Array declarator: element type in DataType, total element count in
 	// ArraySize. Slot = count * element size; the LocalVar keeps the
@@ -159,7 +270,7 @@ func (f *funcState) spStmtInitArray(lv *LocalVar, init *ASTNode, elemTy CType, t
 	// String literal into a byte-element array: copy bytes + NUL.
 	if init.Type == NodeString && elemTy.Size == 1 {
 		cooked := spassUnescape(spStmtStripQuotes(init.Value))
-		lab := f.sp.strLit(cooked)
+		lab := f.strLit(cooked)
 		n := len(cooked) + 1 // include NUL
 		if n > total {
 			n = total
@@ -272,6 +383,8 @@ func (f *funcState) spStmtDoWhile(n *ASTNode) error {
 
 func (f *funcState) spStmtFor(n *ASTNode) error {
 	init, cond, incr, body := n.ForInit, n.ForCond, n.ForIncr, n.ForBody
+	restore := f.pushForInitLocals(init)
+	defer restore()
 	if body == nil && len(n.Children) > 0 {
 		body = n.Children[len(n.Children)-1]
 	}
@@ -425,10 +538,10 @@ func (f *funcState) spStmtSwitch(n *ASTNode) error {
 // movl/movabs), matching C promotion of the compared values.
 func (f *funcState) spStmtCmpGoto(condSlot Addr, condTy CType, kv SVal, label string) {
 	if condTy.IsFloat {
-		xc := f.scratchXMM()
-		ld := condSlot
-		ld.Size = condTy.Size
-		f.encMovXMMMem(xc, ld, true)
+		// Allocate the case value first, then load the condition into a
+		// scratch that cannot alias it (a KXMM case value may already sit
+		// in xmm0/xmm1, e.g. a call result; the round-robin phase can hand
+		// that register back and the load would destroy the comparator).
 		var xk int
 		if kv.Kind == KXMM {
 			xk = kv.Reg
@@ -436,6 +549,10 @@ func (f *funcState) spStmtCmpGoto(condSlot Addr, condTy CType, kv SVal, label st
 			xk = f.scratchXMM()
 			f.encIntToXMM(xk, kv)
 		}
+		xc := f.scratchXMMNot(xk)
+		ld := condSlot
+		ld.Size = condTy.Size
+		f.encMovXMMMem(xc, ld, true)
 		f.encUcomisd(xc, xk)
 		skip := f.localLabel("sw_nan")
 		f.encJcc(0x8A, skip) // jp (0F 8A): unordered (NaN) never equals
@@ -496,6 +613,22 @@ func (f *funcState) spStmtReturn(n *ASTNode) error {
 		if m.Reg != 0 {
 			f.encMovXMMReg(0, m.Reg)
 		}
+	case f.retTy.Size > 8 && exIsStructTy(f.retTy, f.sp):
+		// 9-16-byte struct: SysV returns the two eightbytes in RAX:RDX.
+		// `v` is a KMem (struct local) from exIdentifier; load both halves.
+		// Without the RDX half the caller (exCollectCall) reads garbage
+		// in ret1/ret2, e.g. bell's `tree_panel_return` 4-int struct.
+		if v.Kind != KMem {
+			return unsupported("small struct return value", n)
+		}
+		loTy := CType{Name: "long", Size: 8, Signed: true}
+		lo := v.Mem
+		lo.Size = 8
+		hi := v.Mem
+		hi.Disp += 8
+		hi.Size = 8
+		f.encMovRegMem(REG_RAX, lo, loTy)
+		f.encMovRegMem(REG_RDX, hi, loTy)
 	default:
 		m := f.materialize(v)
 		if m.Kind != KReg {
@@ -683,12 +816,29 @@ func (f *funcState) spStmtCopySret(src Addr, size int) {
 			sa.Disp += off
 			sa.Size = chunk
 		}
+		// Reserve the destination-pointer register AND a scratch-based
+		// source address so the source-value scratch cannot alias either.
+		// ahoy_feed_target_wh returned `ahoy_feed_targets[i]` whose address
+		// lived in r11; rv reused r11, so the second field load read from
+		// the first field's VALUE (fault 0x15400000021) in momatoman.
+		relRB := f.reserveScratch(rb)
+		relSA := func() func() {
+			if sa.RegBase >= 0 && sa.RegBase != REG_RBP && sa.RegBase != REG_RSP {
+				return f.reserveScratch(sa.RegBase)
+			}
+			return func() {}
+		}()
 		rv := f.scratchReg()
 		if chunk == 1 {
 			rv = spStmtByteReg
+			if rv == rb || rv == sa.RegBase {
+				rv = spStmtByteReg2
+			}
 		}
 		f.encMovRegMem(rv, sa, spStmtChunkTy(chunk))
 		f.encMovMemReg(Addr{RegBase: rb, Disp: off, Index: -1, Scale: 1, Size: chunk}, rv, spStmtChunkTy(chunk))
+		relSA()
+		relRB()
 		off += chunk
 	}
 }
