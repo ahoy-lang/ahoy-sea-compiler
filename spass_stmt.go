@@ -256,10 +256,18 @@ func (f *funcState) spStmtVarDecl(n *ASTNode) error {
 	f.declare(n.VarName, ty)
 	if len(n.Children) > 0 {
 		init := n.Children[0]
-		v := f.genRVal(init)
-		v = f.spStmtMaybeConvert(v, ty)
 		dst := f.memAddrOfIdent(n.VarName, n)
-		f.spStmtStore(dst, v, ty)
+		if ty.Size > 8 && spZeroAggregateInit(f.sp, init) {
+			// An all-zero aggregate literal needs no temporary: zero the
+			// declared slot directly. Otherwise genRVal builds a temp
+			// literal and copies it here (zeroing the temp, then 4-8
+			// load/store pairs for e.g. a 32-byte AhoyArenaMark).
+			f.spStmtZero(dst, ty.Size)
+		} else {
+			v := f.genRVal(init)
+			v = f.spStmtMaybeConvert(v, ty)
+			f.spStmtStore(dst, v, ty)
+		}
 	}
 	f.spillAll()
 	return nil
@@ -968,6 +976,28 @@ func (f *funcState) spStmtCopySret(src Addr, size int) {
 }
 
 // spStmtZero zeroes size bytes at dst (C partial-initializer semantics).
+// spZeroAggregateInit reports whether n is an all-zero aggregate initializer
+// (a scalar 0, or a compound literal whose every element is a scalar zero).
+// Such initializers can zero the destination slot directly instead of
+// materializing a temporary and copying it.
+func spZeroAggregateInit(sp *SPass, n *ASTNode) bool {
+	if n == nil {
+		return false
+	}
+	if v, ok := sp.memConstUint(n); ok && v == 0 {
+		return true
+	}
+	if n.Type != NodeCompoundLiteral || len(n.Children) == 0 {
+		return false
+	}
+	for _, ch := range n.Children {
+		if v, ok := sp.memConstUint(ch); !ok || v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (f *funcState) spStmtZero(dst Addr, size int) {
 	off := 0
 	for off < size {
