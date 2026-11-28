@@ -112,6 +112,14 @@ func (o *ObjectFile) WriteELF(path string) error {
 		}
 	}
 
+	// Local static functions whose calls were resolved during the ordered
+	// merge need no ELF symbol unless a relocation still names them. Keep
+	// other locals (especially section-relative data) unchanged.
+	referenced := make(map[string]bool, len(o.Relocs))
+	for _, r := range o.Relocs {
+		referenced[r.Symbol] = true
+	}
+
 	// Symbol table entries.
 	type faSymOut struct {
 		name  string
@@ -149,6 +157,9 @@ func (o *ObjectFile) WriteELF(path string) error {
 			continue // undefined; handled with globals
 		}
 		if s.Global {
+			continue
+		}
+		if ex.typ == "func" && !referenced[s.Name] {
 			continue
 		}
 		t := faSTTNotype
@@ -335,8 +346,39 @@ func (o *ObjectFile) WriteELF(path string) error {
 	}
 	shoff := (off + 7) / 8 * 8
 
-	// Emit.
-	out := make([]byte, 0, shoff+uint64((len(secs)+1)*64))
+	// Emit directly into the file at precomputed offsets. Building a second
+	// ~17MB object buffer copied text/relocations once in Go and again in
+	// os.WriteFile; WriteAt needs only a handful of syscalls for whole
+	// sections and avoids that allocation/copy.
+	totalSize := shoff + uint64((len(secs)+1)*64)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0644)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		_ = f.Close()
+		if !ok {
+			_ = os.Remove(path)
+		}
+	}()
+	if err := f.Truncate(int64(totalSize)); err != nil {
+		return err
+	}
+	writeAt := func(data []byte, off uint64) error {
+		for len(data) > 0 {
+			n, werr := f.WriteAt(data, int64(off))
+			if werr != nil {
+				return werr
+			}
+			if n == 0 {
+				return fmt.Errorf("short ELF write at offset %d", off)
+			}
+			data = data[n:]
+			off += uint64(n)
+		}
+		return nil
+	}
 	var hdr [64]byte
 	hdr[0] = 0x7F
 	hdr[1] = 'E'
@@ -353,19 +395,18 @@ func (o *ObjectFile) WriteELF(path string) error {
 	hdr[58] = 64
 	putU16(hdr[60:], uint16(len(secs)+1))
 	putU16(hdr[62:], uint16(secIdx[".shstrtab"]))
-	out = append(out, hdr[:]...)
+	if err := writeAt(hdr[:], 0); err != nil {
+		return err
+	}
 	for _, sc := range secs {
-		for uint64(len(out)) < sc.off {
-			out = append(out, 0)
-		}
-		if sc.typ != faSHTNobits {
-			out = append(out, sc.data...)
+		if sc.typ != faSHTNobits && len(sc.data) > 0 {
+			if err := writeAt(sc.data, sc.off); err != nil {
+				return err
+			}
 		}
 	}
-	for uint64(len(out)) < shoff {
-		out = append(out, 0)
-	}
-	out = append(out, make([]byte, 64)...) // NULL section
+	sections := make([]byte, 0, (len(secs)+1)*64)
+	sections = append(sections, make([]byte, 64)...) // NULL section
 	for _, sc := range secs {
 		var sh [64]byte
 		putU32(sh[0:], shOff[sc.name])
@@ -381,9 +422,16 @@ func (o *ObjectFile) WriteELF(path string) error {
 		putU32(sh[44:], sc.info)
 		putU64(sh[48:], sc.align)
 		putU64(sh[56:], sc.entsz)
-		out = append(out, sh[:]...)
+		sections = append(sections, sh[:]...)
 	}
-	return os.WriteFile(path, out, 0644)
+	if err := writeAt(sections, shoff); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 func putU16(b []byte, v uint16) {

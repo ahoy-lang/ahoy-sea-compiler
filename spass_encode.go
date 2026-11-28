@@ -503,9 +503,7 @@ func (f *funcState) encAddRsp(n int) {
 func (f *funcState) encCallSym(name string) {
 	opPos := uint64(len(f.text))
 	f.text = append(f.text, 0xE8, 0, 0, 0, 0)
-	f.sp.mu.Lock()
 	_, local := f.sp.definedFuncs[name]
-	f.sp.mu.Unlock()
 	if local {
 		f.callFixups = append(f.callFixups, spCallFix{pos: opPos + 1, target: name})
 		return

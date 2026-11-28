@@ -10,11 +10,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
-	"crypto/sha256"
+	"encoding/binary"
 	"encoding/gob"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
@@ -86,67 +86,172 @@ func initFnCompilerHash() {
 		fnCompilerHash = 1
 		return
 	}
-	b, err := os.ReadFile(exe)
+	fi, err := os.Stat(exe)
 	if err != nil {
 		fnCompilerHash = 1
 		return
 	}
-	sum := sha256.Sum256(b)
-	fnCompilerHash = binaryUint64(sum[:8])
+	// Rebuilding the compiler changes its mtime/size; hashing those avoids
+	// reading and SHA-256ing the entire ~11MB binary on every invocation.
+	h := newFastFNV64()
+	h.integer(int(fi.Size()))
+	h.integer(int(fi.ModTime().UnixNano()))
+	fnCompilerHash = h.sum()
 }
 
-func binaryUint64(b []byte) uint64 {
-	var v uint64
-	for i := 0; i < 8 && i < len(b); i++ {
-		v |= uint64(b[i]) << (8 * i)
-	}
-	return v
+// fastFNV64 is the allocation-free FNV-1a writer used for cache digests.
+// Cache identities are compiler-versioned, so the direct implementation can
+// avoid hash.Hash interface calls and temporary []byte allocations.
+type fastFNV64 struct{ h uint64 }
+
+func newFastFNV64() fastFNV64 {
+	return fastFNV64{h: 14695981039346656037}
 }
+
+func (f *fastFNV64) raw(s string) {
+	for i := 0; i < len(s); i++ {
+		f.h ^= uint64(s[i])
+		f.h *= 1099511628211
+	}
+}
+
+func (f *fastFNV64) rawBytes(b []byte) {
+	for _, v := range b {
+		f.h ^= uint64(v)
+		f.h *= 1099511628211
+	}
+}
+
+func (f *fastFNV64) str(s string) {
+	f.raw(s)
+	f.h ^= 0
+	f.h *= 1099511628211
+}
+
+func (f *fastFNV64) byte(v byte) {
+	f.h ^= uint64(v)
+	f.h *= 1099511628211
+}
+
+func (f *fastFNV64) integer(v int) {
+	var buf [20]byte
+	f.rawBytes(strconv.AppendInt(buf[:0], int64(v), 10))
+}
+
+func (f *fastFNV64) list(values []string) {
+	for i, s := range values {
+		if i > 0 {
+			f.byte(',')
+		}
+		f.raw(s)
+	}
+	f.byte(0)
+}
+
+func (f *fastFNV64) integerList(values []int) {
+	for i, v := range values {
+		if i > 0 {
+			f.byte(',')
+		}
+		f.integer(v)
+	}
+	f.byte(0)
+}
+
+func (f *fastFNV64) sum() uint64 { return f.h }
 
 // fnTUDigest hashes shared state that can change how ANY function is
 // emitted. Body tokens are deliberately excluded (per-function hashes
 // cover those), so editing one function doesn't invalidate the rest.
 func fnTUDigest(s *SPass, funcs []*ASTNode) uint64 {
-	put := func(h io.Writer, parts ...string) {
-		for _, p := range parts {
-			io.WriteString(h, p)
-			h.Write([]byte{0})
-		}
+	// Use the signature-pass snapshot when available: it is unaffected by
+	// whether function bodies were parsed (body-local types must not change
+	// the digest of code that is cached per function).
+	structs, typedefs, enums := s.structs, s.typedefs, s.enums
+	if s.digestStructs != nil {
+		structs = s.digestStructs
 	}
-	h := fnv.New64a()
-	names := make([]string, 0, len(s.structs))
-	for n := range s.structs {
+	if s.digestTypedefs != nil {
+		typedefs = s.digestTypedefs
+	}
+	if s.digestEnums != nil {
+		enums = s.digestEnums
+	}
+	h := newFastFNV64()
+	names := make([]string, 0, len(structs))
+	for n := range structs {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		d := s.structs[n]
-		put(h, "struct", n, strconv.Itoa(d.Size), strconv.Itoa(d.Align))
+		d := structs[n]
+		// Header-derived structs with unresolved layouts are built from
+		// comment-polluted tokens and are not layout-stable across runs;
+		// they are never emitted by the code we cache. Exclude them.
+		if d == nil || d.Align == 0 || strings.HasPrefix(n, "__anon_") {
+			continue
+		}
+		h.str("struct")
+		h.str(n)
+		h.integer(d.Size)
+		h.byte(0)
+		h.integer(d.Align)
+		h.byte(0)
 		for _, m := range d.Members {
-			put(h, "member", m.Name, m.Type, strconv.Itoa(m.Offset), strconv.Itoa(m.Size), strings.Join(itoaSlice(m.Dims), ","))
+			h.str("member")
+			h.str(m.Name)
+			h.str(m.Type)
+			h.integer(m.Offset)
+			h.byte(0)
+			h.integer(m.Size)
+			h.byte(0)
+			h.integerList(m.Dims)
 		}
 	}
 	names = names[:0]
-	for n := range s.typedefs {
+	for n := range typedefs {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		put(h, "typedef", n, s.typedefs[n])
+		if strings.HasPrefix(n, "__anon_") {
+			continue
+		}
+		h.str("typedef")
+		h.str(n)
+		h.str(typedefs[n])
 	}
 	names = names[:0]
-	for n := range s.enums {
+	for n := range enums {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		put(h, "enum", n, strconv.Itoa(s.enums[n]))
+		h.str("enum")
+		h.str(n)
+		h.integer(enums[n])
+		h.byte(0)
 	}
-	// Non-.text symbols (globals) affect RIP-relative references.
-	for _, sy := range s.syms {
-		if sy.Section != ".text" && sy.Section != ".rodata" {
-			put(h, "sym", sy.Name, sy.Section, strconv.FormatUint(sy.Offset, 16), strconv.FormatUint(sy.Size, 16))
+	// Global symbols affect RIP-relative references. Use the parser's
+	// global table (sorted): emitted symbol offsets are assigned by a
+	// parallel pass and are not stable across runs.
+	names = names[:0]
+	for n := range s.globals {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		g := s.globals[n]
+		if g == nil {
+			continue
 		}
+		h.str("global")
+		h.str(n)
+		h.str(g.Type)
+		h.integer(g.Size)
+		h.byte(0)
+		h.integer(g.ArraySize)
+		h.byte(0)
 	}
 	names = names[:0]
 	for n := range s.funcSigs {
@@ -155,35 +260,197 @@ func fnTUDigest(s *SPass, funcs []*ASTNode) uint64 {
 	sort.Strings(names)
 	for _, n := range names {
 		sig := s.funcSigs[n]
-		put(h, "sig", n, sig.ReturnType, strings.Join(sig.ParamTypes, ","))
+		h.str("sig")
+		h.str(n)
+		h.str(sig.ReturnType)
+		h.list(sig.ParamTypes)
 	}
 	for _, fn := range funcs {
-		put(h, "func", fn.Name, fn.ReturnType, strings.Join(fn.Params, ","), strings.Join(fn.ParamTypes, ","))
+		h.str("func")
+		h.str(fn.Name)
+		h.str(fn.ReturnType)
+		h.list(fn.Params)
+		h.list(fn.ParamTypes)
 	}
-	return h.Sum64()
+	return h.sum()
 }
 
-func itoaSlice(vals []int) []string {
-	out := make([]string, len(vals))
-	for i, v := range vals {
-		out[i] = strconv.Itoa(v)
+// The cache uses a flat binary format instead of gob: decoding a 25MB gob
+// file of ~4800 function entries took ~70ms, a large fraction of genTU on a
+// warm compile. The flat format is read with direct slice copies.
+const fnCacheMagic = "FNC2"
+
+func boolByte(v bool) byte {
+	if v {
+		return 1
 	}
-	return out
+	return 0
 }
+
+type fnBinReader struct {
+	b  []byte
+	p  int
+	ok bool
+}
+
+func (r *fnBinReader) take(n int) []byte {
+	if !r.ok || n < 0 || n > len(r.b)-r.p {
+		r.ok = false
+		return nil
+	}
+	v := r.b[r.p : r.p+n]
+	r.p += n
+	return v
+}
+func (r *fnBinReader) u8() byte {
+	v := r.take(1)
+	if len(v) != 1 {
+		return 0
+	}
+	return v[0]
+}
+func (r *fnBinReader) u32() uint32 {
+	v := r.take(4)
+	if len(v) != 4 {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(v)
+}
+func (r *fnBinReader) u64() uint64 {
+	v := r.take(8)
+	if len(v) != 8 {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(v)
+}
+func (r *fnBinReader) i64() int64    { return int64(r.u64()) }
+func (r *fnBinReader) str() string   { return string(r.take(int(r.u32()))) }
+func (r *fnBinReader) bytes() []byte { return r.take(int(r.u32())) }
+
+// count reads a collection length and rejects impossible counts before the
+// caller allocates. minEntry is the smallest possible encoded element size.
+func (r *fnBinReader) count(minEntry int) int {
+	n := int(r.u32())
+	if !r.ok || n < 0 || (minEntry > 0 && n > (len(r.b)-r.p)/minEntry) {
+		r.ok = false
+		return 0
+	}
+	return n
+}
+
+// fnBinWriter streams the flat cache format through a bufio.Writer. The old
+// implementation first built the entire ~25MB cache in memory and then copied
+// it again in os.WriteFile; on a cold compile that was pure latency.
+type fnBinWriter struct {
+	w   io.Writer
+	b   [8]byte
+	err error
+}
+
+func (w *fnBinWriter) write(p []byte) {
+	if w.err != nil {
+		return
+	}
+	_, w.err = w.w.Write(p)
+}
+
+func (w *fnBinWriter) u8(v byte) { w.b[0] = v; w.write(w.b[:1]) }
+func (w *fnBinWriter) u32(v uint32) {
+	binary.LittleEndian.PutUint32(w.b[:4], v)
+	w.write(w.b[:4])
+}
+func (w *fnBinWriter) u64(v uint64) {
+	binary.LittleEndian.PutUint64(w.b[:], v)
+	w.write(w.b[:])
+}
+func (w *fnBinWriter) i64(v int64)    { w.u64(uint64(v)) }
+func (w *fnBinWriter) str(v string)   { w.u32(uint32(len(v))); w.write([]byte(v)) }
+func (w *fnBinWriter) bytes(v []byte) { w.u32(uint32(len(v))); w.write(v) }
 
 func loadFnCache(path string, compiler, tu uint64) map[uint64]fnCacheEntry {
 	b, err := os.ReadFile(path)
-	if err != nil {
+	if err != nil || len(b) < 28 || string(b[:4]) != fnCacheMagic {
 		return nil
 	}
-	var c fnCacheFile
-	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&c); err != nil {
+	r := &fnBinReader{b: b, p: 4, ok: true}
+	if v := r.u32(); int(v) != fnCacheVersion {
 		return nil
 	}
-	if c.Version != fnCacheVersion || c.Compiler != compiler || c.TU != tu {
+	if r.u64() != compiler || r.u64() != tu {
 		return nil
 	}
-	return c.Entries
+	n := r.count(53) // name/hash/flags/size + eight collection lengths
+	if !r.ok {
+		return nil
+	}
+	out := make(map[uint64]fnCacheEntry, n)
+	for i := 0; i < n; i++ {
+		var e fnCacheEntry
+		e.Name = r.str()
+		e.Hash = r.u64()
+		e.Global = r.u8() != 0
+		e.Size = int(r.u64())
+		e.Text = r.bytes()
+		e.Rodata = r.bytes()
+		nr := r.count(28) // section string, offset, symbol string, type, addend
+		if !r.ok {
+			return nil
+		}
+		e.Relocs = make([]ObjReloc, nr)
+		for j := 0; j < nr; j++ {
+			e.Relocs[j] = ObjReloc{Section: r.str(), Offset: r.u64(), Symbol: r.str(),
+				Type: RelocationType(r.u32()), Addend: r.i64()}
+		}
+		ns := r.count(26) // two strings, offset, two flags, size
+		if !r.ok {
+			return nil
+		}
+		e.Syms = make([]ObjSymbol, ns)
+		for j := 0; j < ns; j++ {
+			e.Syms[j] = ObjSymbol{Name: r.str(), Section: r.str(), Offset: r.u64(),
+				Global: r.u8() != 0, Local: r.u8() != 0, Size: r.u64()}
+		}
+		nf := r.count(20) // position, key string, addend
+		if !r.ok {
+			return nil
+		}
+		e.RoFixups = make([]cacheRoFix, nf)
+		for j := 0; j < nf; j++ {
+			e.RoFixups[j] = cacheRoFix{Pos: r.u64(), Key: r.str(), Add: r.i64()}
+		}
+		nc := r.count(12) // position, target string
+		if !r.ok {
+			return nil
+		}
+		e.CallFixups = make([]cacheCallFix, nc)
+		for j := 0; j < nc; j++ {
+			e.CallFixups[j] = cacheCallFix{Pos: r.u64(), Target: r.str()}
+		}
+		nl := r.count(4) // length-prefixed string
+		if !r.ok {
+			return nil
+		}
+		e.Strs = make([]string, nl)
+		for j := 0; j < nl; j++ {
+			e.Strs[j] = r.str()
+		}
+		nd := r.count(4)
+		if !r.ok {
+			return nil
+		}
+		e.Floats = make([]string, nd)
+		for j := 0; j < nd; j++ {
+			e.Floats[j] = r.str()
+		}
+		if !r.ok {
+			return nil
+		}
+		out[e.Hash] = e
+	}
+	if !r.ok || r.p != len(b) {
+		return nil
+	}
+	return out
 }
 
 func entryFromFres(name string, hash uint64, r fres, fs *funcState) fnCacheEntry {
@@ -216,20 +483,137 @@ func fresFromEntry(e fnCacheEntry, idx int) fres {
 	return r
 }
 
-func saveFnCache(path string, compiler, tu uint64, entries map[uint64]fnCacheEntry) {
+// fnIndexPath is a compiler-keyed index of every function name/hash pair
+// that currently has cached machine code. It is read right after the
+// parser's signature pass so unchanged function bodies can be skipped
+// entirely (their AST is never used: genTU reuses the cached fres).
+func fnIndexPath(compiler uint64) string {
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "ahoy", "sea", fmt.Sprintf("fnindex-v%d-%016x.gob", fnCacheVersion, compiler))
+}
+
+type fnIndexFile struct {
+	Compiler  uint64
+	SigDigest uint64            // digest of signature-pass shared state; guards body skipping
+	Fns       map[string]uint64 // name -> FnHash
+}
+
+func loadFnIndex(compiler, sigDigest uint64) map[string]uint64 {
+	b, err := os.ReadFile(fnIndexPath(compiler))
+	if err != nil {
+		return nil
+	}
+	var idx fnIndexFile
+	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&idx); err != nil ||
+		idx.Compiler != compiler || idx.SigDigest != sigDigest {
+		return nil
+	}
+	return idx.Fns
+}
+
+func saveFnIndex(compiler, sigDigest uint64, fns map[string]uint64) {
 	var buf bytes.Buffer
-	c := fnCacheFile{Version: fnCacheVersion, Compiler: compiler, TU: tu, Entries: entries}
-	if err := gob.NewEncoder(&buf).Encode(&c); err != nil {
+	if err := gob.NewEncoder(&buf).Encode(fnIndexFile{Compiler: compiler, SigDigest: sigDigest, Fns: fns}); err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	base := filepath.Dir(fnIndexPath(compiler))
+	if err := os.MkdirAll(base, 0755); err != nil {
 		return
 	}
+	path := fnIndexPath(compiler)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, buf.Bytes(), 0644); err != nil {
 		return
 	}
 	_ = os.Rename(tmp, path)
+}
+
+func saveFnCache(path string, compiler, tu, sigDigest uint64, entries map[uint64]fnCacheEntry) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return
+	}
+	bw := bufio.NewWriterSize(f, 1<<20)
+	w := &fnBinWriter{w: bw}
+	w.write([]byte(fnCacheMagic))
+	w.u32(fnCacheVersion)
+	w.u64(compiler)
+	w.u64(tu)
+	w.u32(uint32(len(entries)))
+	for _, e := range entries {
+		w.str(e.Name)
+		w.u64(e.Hash)
+		w.u8(boolByte(e.Global))
+		w.u64(uint64(e.Size))
+		w.bytes(e.Text)
+		w.bytes(e.Rodata)
+		w.u32(uint32(len(e.Relocs)))
+		for _, v := range e.Relocs {
+			w.str(v.Section)
+			w.u64(v.Offset)
+			w.str(v.Symbol)
+			w.u32(uint32(v.Type))
+			w.i64(v.Addend)
+		}
+		w.u32(uint32(len(e.Syms)))
+		for _, v := range e.Syms {
+			w.str(v.Name)
+			w.str(v.Section)
+			w.u64(v.Offset)
+			w.u8(boolByte(v.Global))
+			w.u8(boolByte(v.Local))
+			w.u64(v.Size)
+		}
+		w.u32(uint32(len(e.RoFixups)))
+		for _, v := range e.RoFixups {
+			w.u64(v.Pos)
+			w.str(v.Key)
+			w.i64(v.Add)
+		}
+		w.u32(uint32(len(e.CallFixups)))
+		for _, v := range e.CallFixups {
+			w.u64(v.Pos)
+			w.str(v.Target)
+		}
+		w.u32(uint32(len(e.Strs)))
+		for _, v := range e.Strs {
+			w.str(v)
+		}
+		w.u32(uint32(len(e.Floats)))
+		for _, v := range e.Floats {
+			w.str(v)
+		}
+	}
+	if w.err == nil {
+		w.err = bw.Flush()
+	}
+	if closeErr := f.Close(); w.err == nil {
+		w.err = closeErr
+	}
+	if w.err != nil {
+		os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return
+	}
+	// Refresh the compiler-keyed name/hash index. Loading it before body
+	// parsing lets the parser skip AST construction for cached functions.
+	if fnCacheEnabled() {
+		fns := make(map[string]uint64, len(entries))
+		for _, e := range entries {
+			fns[e.Name] = e.Hash
+		}
+		saveFnIndex(compiler, sigDigest, fns)
+	}
 }
 
 // replayFnLiterals interns a cached function's literals so the labels

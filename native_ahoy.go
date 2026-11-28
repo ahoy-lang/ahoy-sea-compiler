@@ -206,12 +206,10 @@ func (t *nativeTranslator) translateFunction(fn *ahoy.ASTNode, pnames, ptypes []
 		return nil, fmt.Errorf("%s: %w", fn.Value, err)
 	}
 	return &ASTNode{
-		Type:       NodeFunction,
-		Name:       name,
-		ReturnType: ret,
-		Params:     append([]string{}, pnames...),
-		ParamTypes: append([]string{}, ptypes...),
-		Children:   []*ASTNode{blk},
+		Type:            NodeFunction,
+		Name:            name,
+		ASTFunctionMeta: &ASTFunctionMeta{ReturnType: ret, Params: append([]string{}, pnames...), ParamTypes: append([]string{}, ptypes...)},
+		Children:        []*ASTNode{blk},
 	}, nil
 }
 
@@ -219,9 +217,9 @@ func (t *nativeTranslator) translateFunction(fn *ahoy.ASTNode, pnames, ptypes []
 func nativeMainWrapper() *ASTNode {
 	call := &ASTNode{Type: NodeCall, Name: "__ahoy_native_main"}
 	return &ASTNode{
-		Type:       NodeFunction,
-		Name:       "main",
-		ReturnType: "int",
+		Type:            NodeFunction,
+		Name:            "main",
+		ASTFunctionMeta: &ASTFunctionMeta{ReturnType: "int"},
 		Children: []*ASTNode{{Type: NodeBlock, Children: []*ASTNode{
 			{Type: NodeExprStmt, Children: []*ASTNode{call}},
 			{Type: NodeReturn, Children: []*ASTNode{{Type: NodeNumber, Value: "0", DataType: "int"}}},
@@ -372,7 +370,7 @@ func (t *nativeTranslator) translateVarDecl(n *ahoy.ASTNode) (*ASTNode, error) {
 			return nil, t.unsupported("variable type %q", n.DataType)
 		}
 	}
-	out := &ASTNode{Type: NodeVarDecl, VarName: name}
+	out := &ASTNode{Type: NodeVarDecl, VarName: name, ASTVarMeta: &ASTVarMeta{}}
 	if len(n.Children) > 0 {
 		if len(n.Children) != 1 {
 			return nil, t.unsupported("multi-value declaration %q", name)
@@ -618,6 +616,7 @@ func buildNativeProgram(ast *ASTNode, tr *nativeTranslator, cfg ahoyRunConfig) e
 	if err := sp.genTU(ast); err != nil {
 		return fmt.Errorf("native codegen: %w", err)
 	}
+	defer sp.startFnCacheWrite()()
 	obj := sp.finish()
 	if obj == nil {
 		return fmt.Errorf("native codegen produced no object")

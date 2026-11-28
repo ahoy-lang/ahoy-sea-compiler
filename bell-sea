@@ -26,7 +26,7 @@ if [ ! -x "$real_bin" ]; then
 fi
 if [ ! -x "$sea" ]; then
     echo "bell-sea: sea compiler not found at $sea" >&2
-    echo "          build it with:  (cd $here && go build -o ccompiler .)" >&2
+    echo "          build it with:  (cd $here && ./build.sh)" >&2
     exit 1
 fi
 
@@ -134,6 +134,23 @@ if [ "$token_pass" = 1 ]; then
     sea_backend_flags+=(-token-pass)
 elif [ -z "${AHOY_SEA_NO_SINGLE_PASS:-}" ]; then
     sea_backend_flags+=(-single-pass)
+    # Function-level codegen cache: an edit to one Ahoy source changes only
+    # a handful of functions in the generated unity; the rest reuse cached
+    # machine code. Keyed on function token hashes + TU layout + compiler
+    # binary, so stale code is never used. Set SEA_FNCACHE=0 to disable.
+    if [ "${SEA_FNCACHE:-1}" = 1 ]; then
+        export SEA_FNCACHE=1
+    else
+        unset SEA_FNCACHE
+    fi
+    # The parser allocates hundreds of thousands of arena-backed AST nodes.
+    # The default GC goal (100%) spends ~45ms rescanning them mid-parse on
+    # bell's 12MB unity. A higher goal cuts that with no change in peak RSS
+    # (the parser forces one full collection once the AST is complete).
+    # Opt out by setting GOGC explicitly (e.g. GOGC=off).
+    if [ -z "${GOGC:-}" ]; then
+        export GOGC=400
+    fi
 fi
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/ahoy/sea"
 cache_key=""

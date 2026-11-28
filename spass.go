@@ -195,12 +195,9 @@ func ctypeResolve(t string, p *SPass) (CType, bool) {
 // voting; padding-only chunks default to int), so spass agrees with both
 // TU-internal callers and external SysV code to the same degree.
 func spChunkClasses(sp *SPass, structName string) []string {
-	sp.chunkCacheMu.Lock()
-	if cached, ok := sp.chunkCache[structName]; ok {
-		sp.chunkCacheMu.Unlock()
-		return cached
+	if cached, ok := sp.chunkCache.Load(structName); ok {
+		return cached.([]string)
 	}
-	sp.chunkCacheMu.Unlock()
 	t := strings.TrimSpace(structName)
 	for _, q := range []string{"const ", "volatile ", "static ", "extern ", "struct ", "union "} {
 		t = strings.TrimSpace(strings.TrimPrefix(t, q))
@@ -218,9 +215,7 @@ func spChunkClasses(sp *SPass, structName string) []string {
 	}
 	def, ok := sp.structs[t]
 	if !ok {
-		sp.chunkCacheMu.Lock()
-		sp.chunkCache[structName] = nil
-		sp.chunkCacheMu.Unlock()
+		sp.chunkCache.Store(structName, []string(nil))
 		return nil
 	}
 	n := (def.Size + 7) / 8
@@ -257,9 +252,9 @@ func spChunkClasses(sp *SPass, structName string) []string {
 			classes[i] = "sse"
 		}
 	}
-	sp.chunkCacheMu.Lock()
-	sp.chunkCache[structName] = classes
-	sp.chunkCacheMu.Unlock()
+	if cached, loaded := sp.chunkCache.LoadOrStore(structName, classes); loaded {
+		return cached.([]string)
+	}
 	return classes
 }
 
@@ -341,6 +336,16 @@ type LocalVar struct {
 	homeStruct int
 }
 
+// spInternState is the mutable TU-wide literal intern table. It is shared by
+// all SPass views; type tables may differ per fused parse/codegen worker.
+type spInternState struct {
+	mu        sync.Mutex
+	strTab    sync.Map // C unescaped bytes -> .SPS label
+	floatTab  sync.Map // "D:<bits>" / "F:<bits>" -> .SPC label
+	strByID   []string
+	floatByID []string
+}
+
 // SPass is the whole single-pass backend state for one translation unit.
 // Functions are compiled by a worker pool (see CompileSinglePass); each
 // worker owns a funcState, while sections/symbols merge in order.
@@ -350,6 +355,14 @@ type SPass struct {
 	enums    map[string]int
 	funcSigs map[string]*FunctionSignature
 	globals  map[string]*Symbol // already-collected globals (from parser)
+
+	// Signature-pass snapshot used only for the function cache's TU digest.
+	// Unlike structs/typedefs/enums above, it never gains function-local
+	// types during body parsing, so skipping a cached body doesn't change it.
+	digestStructs  map[string]*StructDef
+	digestTypedefs map[string]string
+	digestEnums    map[string]int
+	sigDigest      uint64 // guards the function index used to skip body parsing
 
 	// Function-static locals, keyed by func+"\x00"+var name. Filled in
 	// genTU's sequential pass 1 (so genDataInit can use the symbol/string
@@ -367,14 +380,14 @@ type SPass struct {
 	syms   []ObjSymbol
 	relocs []ObjReloc
 
-	// Interned constants (dedup across the TU).
-	strTab   map[string]string // C unescaped bytes -> .SPS label
-	floatTab map[string]string // "D:<bits>" / "F:<bits>" -> .SPC label
-	// Reverse lookup by numeric id (1-based), filled at intern time.
-	// layoutRodata used to scan the whole strTab/floatTab map for each
-	// label (O(n^2), ~11% of bell spass time); these make it O(n).
-	strByID   []string
-	floatByID []string
+	// Anonymous aggregate declarations (`union { ... } u;`) are parsed
+	// before function workers start; token index -> synthetic struct name.
+	anonAggNames map[int]string
+
+	// Interned constants (dedup across the TU). The state pointer is shared
+	// by per-worker SPass views so fused parse/codegen workers can use local
+	// type tables without copying sync.Map values or losing literal order.
+	intern *spInternState
 
 	// TU-defined functions (collected in genTU pass 1; calls to these
 	// resolve locally at merge instead of via PLT).
@@ -383,18 +396,26 @@ type SPass struct {
 	// spChunkClasses memo: struct types repeat across thousands of call
 	// sites; caching the resolved classes avoids redoing typedef walks
 	// and per-member string scans for every struct arg/param.
-	chunkCache   map[string][]string
-	chunkCacheMu sync.Mutex
+	chunkCache *sync.Map
 
 	// Internal counters.
 	strCounter   int
 	floatCounter int
-	labelCounter int
 
-	mu sync.Mutex // guards TU-wide tables during parallel codegen
+	// pendingFnCache writes the function cache after codegen. The pipeline
+	// runs it concurrently with ELF generation/linking on cold builds so
+	// cache maintenance does not add its full serialization time to compile.
+	pendingFnCache func()
 }
 
 // funcState is the per-function worker state.
+type spCallSlot struct {
+	v           SVal
+	reg         int // -1 => stack
+	isXMM       bool
+	structBytes int
+}
+
 type funcState struct {
 	sp     *SPass
 	name   string
@@ -416,6 +437,13 @@ type funcState struct {
 	arrays map[string]memArrDecl
 	frame  int // next free negative rbp offset (grows down, magnitudes)
 
+	// Per-call scratch storage. Argument evaluation can recurse, so each
+	// call depth gets its own []SVal; register assignment happens only after
+	// nested evaluation completes and can reuse one []spCallSlot.
+	argScratch  [8][]SVal
+	callDepth   int
+	slotScratch []spCallSlot
+
 	text   []byte            // this function's .text bytes
 	rodata []byte            // function-local rodata (switch tables etc.; usually empty)
 	labels map[string]uint64 // local label -> text offset
@@ -434,6 +462,7 @@ type funcState struct {
 	xmmIdx        int
 	rsvScratch    uint64
 	paramsEnsured bool // exEnsureParams memo
+	labelCounter  int  // labels are function-scoped; no TU-wide lock needed
 
 	// Prologue/epilogue bookkeeping.
 	sretHome      int    // frame slot holding the hidden sret pointer
@@ -500,19 +529,19 @@ type spFixup struct {
 func NewSPass(structs map[string]*StructDef, typedefs map[string]string,
 	enums map[string]int, funcSigs map[string]*FunctionSignature,
 	globals map[string]*Symbol, oLevel int) *SPass {
-	return &SPass{
+	sp := &SPass{
 		structs:         structs,
 		typedefs:        typedefs,
 		enums:           enums,
 		funcSigs:        funcSigs,
 		globals:         globals,
 		oLevel:          oLevel,
-		strTab:          make(map[string]string),
-		floatTab:        make(map[string]string),
 		definedFuncs:    make(map[string]bool),
-		chunkCache:      make(map[string][]string, 256),
 		staticLocalSyms: make(map[string]string),
+		intern:          &spInternState{},
+		chunkCache:      &sync.Map{},
 	}
+	return sp
 }
 
 // ---------------------------------------------------------------------------
@@ -551,9 +580,7 @@ func (f *funcState) lookup(name string) (*LocalVar, bool) {
 	if lv, ok := f.locals[name]; ok {
 		return lv, true
 	}
-	f.sp.mu.Lock()
 	g, ok := f.sp.globals[name]
-	f.sp.mu.Unlock()
 	if !ok {
 		return nil, false
 	}
@@ -580,21 +607,21 @@ func (s *SPass) alignRodata(n int) {
 // strLit interns a C string literal's *unescaped* bytes, emitting .string
 // data, and returns its label.
 func (s *SPass) strLit(cooked string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if lab, ok := s.strTab[cooked]; ok {
-		return lab
+	if v, ok := s.intern.strTab.Load(cooked); ok {
+		return v.(string)
 	}
 	// Content-addressed label: the function cache replays literals from
 	// cached functions, so labels must not depend on interning order.
 	sum := sha256.Sum256([]byte(cooked))
 	lab := ".SPS_" + hex.EncodeToString(sum[:16])
-	s.strTab[cooked] = lab
-	s.strByID = append(s.strByID, cooked)
+	if v, loaded := s.intern.strTab.LoadOrStore(cooked, lab); loaded {
+		return v.(string)
+	}
+	s.intern.mu.Lock()
+	s.intern.strByID = append(s.intern.strByID, cooked)
+	s.intern.mu.Unlock()
 	// Layout mirrors GAS .string (bytes + NUL); label offsets are fixed
 	// at merge time by the driver's rodata assembly.
-	syms := s.syms
-	_ = syms
 	return lab
 }
 
@@ -606,15 +633,17 @@ func (s *SPass) floatConst(bits uint64, isFloat bool) string {
 		key = "F:"
 	}
 	key += strconv.FormatUint(bits, 16)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if lab, ok := s.floatTab[key]; ok {
-		return lab
+	if v, ok := s.intern.floatTab.Load(key); ok {
+		return v.(string)
 	}
 	sum := sha256.Sum256([]byte(key))
 	lab := ".SPC_" + hex.EncodeToString(sum[:8])
-	s.floatTab[key] = lab
-	s.floatByID = append(s.floatByID, key)
+	if v, loaded := s.intern.floatTab.LoadOrStore(key, lab); loaded {
+		return v.(string)
+	}
+	s.intern.mu.Lock()
+	s.intern.floatByID = append(s.intern.floatByID, key)
+	s.intern.mu.Unlock()
 	return lab
 }
 
@@ -642,11 +671,8 @@ func (f *funcState) floatConst(bits uint64, isFloat bool) string {
 
 // localLabel returns a function-scoped label name.
 func (f *funcState) localLabel(prefix string) string {
-	f.sp.mu.Lock()
-	f.sp.labelCounter++
-	n := f.sp.labelCounter
-	f.sp.mu.Unlock()
-	return ".SPL_" + prefix + "_" + strconv.Itoa(n)
+	f.labelCounter++
+	return ".SPL_" + prefix + "_" + strconv.Itoa(f.labelCounter)
 }
 
 // ---------------------------------------------------------------------------
@@ -878,13 +904,7 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 	// xmm0..7, remainder on the stack (right-to-left push order = forward
 	// emission after alignment). MEMORY-class structs (>16B to
 	// externals) go entirely on the stack (structBytes).
-	type slot struct {
-		v           SVal
-		reg         int // -1 => stack
-		isXMM       bool
-		structBytes int // nonzero for MEMORY-class (stack bytes, 8-aligned)
-	}
-	var slots []slot
+	slots := f.slotScratch[:0]
 	intRegs, xmmRegs := intStart, 0
 	for _, a := range args {
 		if a.Kind == KMemStruct {
@@ -892,25 +912,26 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 			if sb < 8 {
 				sb = 8
 			}
-			slots = append(slots, slot{a, -1, false, sb})
+			slots = append(slots, spCallSlot{a, -1, false, sb})
 			continue
 		}
 		if a.Type.IsFloat {
 			if xmmRegs < 8 {
-				slots = append(slots, slot{v: a, reg: xmmRegs, isXMM: true})
+				slots = append(slots, spCallSlot{v: a, reg: xmmRegs, isXMM: true})
 				xmmRegs++
 			} else {
-				slots = append(slots, slot{v: a, reg: -1, isXMM: true})
+				slots = append(slots, spCallSlot{v: a, reg: -1, isXMM: true})
 			}
 		} else {
 			if intRegs < 6 {
-				slots = append(slots, slot{v: a, reg: spIntArgRegs[intRegs]})
+				slots = append(slots, spCallSlot{v: a, reg: spIntArgRegs[intRegs]})
 				intRegs++
 			} else {
-				slots = append(slots, slot{v: a, reg: -1})
+				slots = append(slots, spCallSlot{v: a, reg: -1})
 			}
 		}
 	}
+	f.slotScratch = slots
 	// Stack args: count first for alignment (total %rsp movement must keep
 	// 16-alignment at the call: our rsp is 8-mod-16 after the call insn
 	// pushes its return address... standard: before call, rsp%16==8, so
@@ -1301,6 +1322,23 @@ func (f *funcState) emitEpilogue() {
 	f.encRet()
 }
 
+// startFnCacheWrite begins cache serialization and returns a wait function.
+// Keeping the wait as a defer overlaps cold-cache maintenance with object
+// generation/linking while still guaranteeing a complete cache at exit.
+func (s *SPass) startFnCacheWrite() func() {
+	save := s.pendingFnCache
+	s.pendingFnCache = nil
+	if save == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		save()
+		close(done)
+	}()
+	return func() { <-done }
+}
+
 // ---------------------------------------------------------------------------
 // Driver: whole-TU single-pass compile
 // ---------------------------------------------------------------------------
@@ -1313,6 +1351,7 @@ func CompileSinglePass(cp *CompilerPipeline) error {
 	if err := sp.genTU(cp.ast); err != nil {
 		return err
 	}
+	defer sp.startFnCacheWrite()()
 	obj := sp.finish()
 	// TODO: write object + link (wired in pipeline step below).
 	_ = obj
@@ -1321,8 +1360,8 @@ func CompileSinglePass(cp *CompilerPipeline) error {
 
 // collectStaticLocals registers each C function-static local in .bss/.data
 // before the parallel codegen workers start. genDataInit uses the symbol
-// and string-intern tables (which take s.mu internally), so it cannot be
-// called from a worker holding s.mu. The mangled name mirrors the one
+// and string-intern tables (which take intern.mu internally), so it cannot
+// be called from a worker holding intern.mu. The mangled name mirrors the one
 // spStmtVarDecl looks up by function + variable name.
 func (s *SPass) collectStaticLocals(fn *ASTNode) error {
 	var walk func(n *ASTNode) error
@@ -1335,8 +1374,12 @@ func (s *SPass) collectStaticLocals(fn *ASTNode) error {
 			sn := *n
 			// Unsized char arrays from string literals have no dims from
 			// the parser; give genDataInit the placeholder it expects.
+			// ASTMeta is shared when an AST node is copied, so clone it
+			// before changing the copy's dimensions.
 			if len(sn.Dims) == 0 && sn.ArraySize == 0 && len(sn.Children) > 0 &&
 				sn.Children[0].Type == NodeString {
+				vm := *sn.ASTVarMeta
+				sn.ASTVarMeta = &vm
 				sn.Dims = []int{0}
 			}
 			if err := s.genDataInit(mangled, &sn); err != nil {
@@ -1349,8 +1392,15 @@ func (s *SPass) collectStaticLocals(fn *ASTNode) error {
 				return err
 			}
 		}
-		for _, c := range []*ASTNode{n.ForInit, n.ForCond, n.ForIncr, n.Target} {
-			if err := walk(c); err != nil {
+		if n.ASTLoopMeta != nil {
+			for _, c := range []*ASTNode{n.ForInit, n.ForCond, n.ForIncr} {
+				if err := walk(c); err != nil {
+					return err
+				}
+			}
+		}
+		if n.Target != nil {
+			if err := walk(n.Target); err != nil {
 				return err
 			}
 		}
@@ -1374,13 +1424,10 @@ type fres struct {
 	err        error
 }
 
-// genTU walks top-level declarations: globals first (data/bss/comm/rodata),
-// function names collected for local-call resolution, then functions
-// (parallel codegen, ordered merge).
-func (s *SPass) genTU(ast *ASTNode) error {
-	// Pass 1 (sequential): globals + collect function nodes/names.
-	// Multi-declarator globals (`static float a, b;`) parse as a top-level
-	// NodeBlock of NodeVarDecls; unwrap so each lands in genGlobal.
+// genGlobalPass emits globals/data/bss and collects function nodes. The
+// token backend uses it too: token codegen cannot emit global initializers
+// (vtable function pointers etc.), so the AST's global pass must still run.
+func (s *SPass) genGlobalPass(ast *ASTNode) ([]*ASTNode, error) {
 	var funcs []*ASTNode
 	var visit func(n *ASTNode) error
 	visit = func(n *ASTNode) error {
@@ -1394,7 +1441,9 @@ func (s *SPass) genTU(ast *ASTNode) error {
 		}
 		switch n.Type {
 		case NodeFunction:
-			if len(n.Children) > 0 {
+			// FnCached functions have no AST body (it was skipped because
+			// their machine code is in the cache) but are still defined.
+			if len(n.Children) > 0 || n.FnCached {
 				funcs = append(funcs, n)
 				s.definedFuncs[n.Name] = true
 				if n.HasStaticLocals {
@@ -1412,8 +1461,20 @@ func (s *SPass) genTU(ast *ASTNode) error {
 	}
 	for _, child := range ast.Children {
 		if err := visit(child); err != nil {
-			return err
+			return nil, err
 		}
+	}
+	return funcs, nil
+}
+
+// genTU walks top-level declarations: globals first (data/bss/comm/rodata),
+// function names collected for local-call resolution, then functions
+// (parallel codegen, ordered merge).
+func (s *SPass) genTU(ast *ASTNode) error {
+	s.pendingFnCache = nil
+	funcs, err := s.genGlobalPass(ast)
+	if err != nil {
+		return err
 	}
 	// Function-level cache (opt-in with SEA_FNCACHE=1): reuse emitted
 	// code for functions whose token hash is unchanged. Shared state that
@@ -1429,6 +1490,9 @@ func (s *SPass) genTU(ast *ASTNode) error {
 	if cacheOn {
 		initFnCompilerHash()
 		compilerHash, tuHash = fnCompilerHash, fnTUDigest(s, funcs)
+		if os.Getenv("SEA_FNCACHE_DBG") != "" {
+			fmt.Fprintf(os.Stderr, "SEA_FNCACHE compiler=%016x tu=%016x funcs=%d structs=%d typedefs=%d\n", compilerHash, tuHash, len(funcs), len(s.structs), len(s.typedefs))
+		}
 		cachePath = fnCachePath(compilerHash, tuHash)
 		cacheEntries = loadFnCache(cachePath, compilerHash, tuHash)
 		if cacheEntries == nil {
@@ -1463,6 +1527,15 @@ func (s *SPass) genTU(ast *ASTNode) error {
 					cacheMu.Lock()
 					cacheHits++
 					cacheMu.Unlock()
+					return
+				}
+				// The parser skipped this body because the compiler-keyed
+				// index said its code was cached. If the TU-specific cache
+				// disagrees, emitting an empty function would silently
+				// miscompile the program. Fail loudly instead.
+				if fn.FnCached {
+					results[idx] = fres{idx: idx, err: fmt.Errorf(
+						"function %s was body-skipped but has no cached code (stale function index)", fn.Name)}
 					return
 				}
 			}
@@ -1501,7 +1574,8 @@ func (s *SPass) genTU(ast *ASTNode) error {
 		for k, e := range newEntries {
 			cacheEntries[k] = e
 		}
-		saveFnCache(cachePath, compilerHash, tuHash, cacheEntries)
+		cacheFilePath, cacheCompiler, cacheTU, cacheSig := cachePath, compilerHash, tuHash, s.sigDigest
+		s.pendingFnCache = func() { saveFnCache(cacheFilePath, cacheCompiler, cacheTU, cacheSig, cacheEntries) }
 	}
 	var errs []string
 	for _, r := range results {
@@ -1527,11 +1601,24 @@ func (s *SPass) genTU(ast *ASTNode) error {
 		off += uint64(len(r.text))
 	}
 	s.text = make([]byte, 0, off)
-	syms := []ObjSymbol{}
+	totalRelocs := len(s.relocs)
+	for _, r := range results {
+		totalRelocs += len(r.relocs) + len(r.roFixups)
+	}
+	if cap(s.relocs) < totalRelocs {
+		relocs := make([]ObjReloc, len(s.relocs), totalRelocs)
+		copy(relocs, s.relocs)
+		s.relocs = relocs
+	}
+	if cap(s.syms) < len(s.syms)+len(results) {
+		syms := make([]ObjSymbol, len(s.syms), len(s.syms)+len(results))
+		copy(syms, s.syms)
+		s.syms = syms
+	}
 	for _, r := range results {
 		base := uint64(len(s.text))
 		s.text = append(s.text, r.text...)
-		syms = append(syms, ObjSymbol{
+		s.syms = append(s.syms, ObjSymbol{
 			Name: r.name, Section: ".text", Offset: base,
 			Global: r.global, Size: uint64(r.size),
 		})
@@ -1539,7 +1626,6 @@ func (s *SPass) genTU(ast *ASTNode) error {
 			rl.Offset += base
 			s.relocs = append(s.relocs, rl)
 		}
-		_ = base
 	}
 	// Resolve TU-local calls (now that every function offset is known).
 	for i, r := range results {
@@ -1558,7 +1644,6 @@ func (s *SPass) genTU(ast *ASTNode) error {
 		}
 		_ = i
 	}
-	s.syms = append(s.syms, syms...)
 	// Data references (RIP-relative) become real relocations: cross-section
 	// distances are the linker's job, not the merge's. The linker resolves
 	// PC32 against the SPC/SPS/global symbols finish() defines.
@@ -1594,12 +1679,13 @@ func (s *SPass) genGlobal(n *ASTNode) error {
 // (SPS labels in numeric order, then SPC labels) and registers their
 // symbols. Called once at merge; workers only intern (never emit bytes).
 func (s *SPass) layoutRodata() {
-	// Strings: .SPS1..N in order. strByID[i-1] is the cooked bytes
-	// interned as label .SPSi (O(1) instead of scanning strTab per label).
-	for _, cooked := range s.strByID {
-		lab := s.strTab[cooked]
+	// Strings in intern order. Labels are content-addressed, so parallel
+	// interning order does not affect cached function code.
+	for _, cooked := range s.intern.strByID {
+		v, _ := s.intern.strTab.Load(cooked)
+		lab, _ := v.(string)
 		if lab == "" {
-			lab = ".SPS_" + strconv.Itoa(len(s.strByID))
+			lab = ".SPS_" + strconv.Itoa(len(s.intern.strByID))
 		}
 		s.alignRodata(1)
 		off := uint64(len(s.rodata))
@@ -1607,11 +1693,12 @@ func (s *SPass) layoutRodata() {
 		s.rodata = append(s.rodata, 0)
 		s.syms = append(s.syms, ObjSymbol{Name: lab, Section: ".rodata", Offset: off})
 	}
-	// Floats: .SPC1..N in order (floatByID[i-1] is the intern key).
-	for _, key := range s.floatByID {
-		lab := s.floatTab[key]
+	// Floats in intern order (floatByID holds the intern key).
+	for _, key := range s.intern.floatByID {
+		v, _ := s.intern.floatTab.Load(key)
+		lab, _ := v.(string)
 		if lab == "" {
-			lab = ".SPC_" + strconv.Itoa(len(s.floatByID))
+			lab = ".SPC_" + strconv.Itoa(len(s.intern.floatByID))
 		}
 		isF := strings.HasPrefix(key, "F:")
 		var bits uint64

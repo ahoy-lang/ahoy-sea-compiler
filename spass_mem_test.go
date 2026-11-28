@@ -257,10 +257,10 @@ func TestSpassMemFoldStructArray(t *testing.T) {
 	}, nil, nil, nil, nil, 0)
 	num := func(v string) *ASTNode { return &ASTNode{Type: NodeNumber, Value: v, DataType: "int"} }
 	init := &ASTNode{Type: NodeCompoundLiteral, DataType: "struct Point",
-		InitFields: []string{"", ""},
+		ASTVarMeta: &ASTVarMeta{InitFields: []string{"", ""}},
 		Children: []*ASTNode{
-			{Type: NodeCompoundLiteral, DataType: "struct Point", Children: []*ASTNode{num("1"), num("2")}},
-			{Type: NodeCompoundLiteral, DataType: "struct Point", Children: []*ASTNode{num("3"), num("4")}},
+			{Type: NodeCompoundLiteral, DataType: "struct Point", ASTVarMeta: &ASTVarMeta{}, Children: []*ASTNode{num("1"), num("2")}},
+			{Type: NodeCompoundLiteral, DataType: "struct Point", ASTVarMeta: &ASTVarMeta{}, Children: []*ASTNode{num("3"), num("4")}},
 		}}
 	buf := make([]byte, 16)
 	var refs []memDataRef
@@ -780,4 +780,38 @@ int main() {
     gs = "yo";
     return (s + gs[0]) % 256;
 }`, 82) // (217 + 121) % 256
+}
+
+func TestSpassMemE2E_ArrayCompoundLiterals(t *testing.T) {
+	memE2E(t, "array-compound-sized", `
+int sum(const int *p, int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++) total += p[i];
+    return total;
+}
+int main() {
+    int *p = (int[4]){1, 2, 3, 4};
+    return sum(p, 4);
+}`, 10)
+	memE2E(t, "array-compound-empty", `
+int sum(const int *p, int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++) total += p[i];
+    return total;
+}
+int main() {
+    int *empty = (int[4]){};
+    return sum(empty, 4);
+}`, 0)
+	memE2E(t, "array-compound-address", `
+struct P { int x; };
+int main() {
+    struct P *p = &(struct P[1]){7}[0];
+    return p->x;
+}`, 7)
+	memE2E(t, "array-compound-unsized", `
+int main() {
+    int *q = (int[]){3, 4, 5};
+    return q[2];
+}`, 5)
 }

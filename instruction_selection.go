@@ -5782,6 +5782,51 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 		return result, nil
 
 	case NodeCompoundLiteral:
+		// Array compound literal: allocate an automatic temporary, initialize
+		// (and zero-fill) its elements, then decay to its address.
+		if open := strings.IndexByte(node.DataType, '['); open >= 0 {
+			elemType := strings.TrimSpace(node.DataType[:open])
+			elemSize := is.getTypeSize(elemType)
+			if elemSize <= 0 {
+				return nil, fmt.Errorf("unknown array compound element type %s", elemType)
+			}
+			count := len(node.Children)
+			if close := strings.IndexByte(node.DataType[open+1:], ']'); close >= 0 {
+				dim := strings.TrimSpace(node.DataType[open+1 : open+1+close])
+				if dim != "" {
+					if declared, err := strconv.Atoi(dim); err == nil && declared > count {
+						count = declared
+					}
+				}
+			}
+			if count < 1 {
+				count = 1
+			}
+			total := count * elemSize
+			tempName := is.newLabel(".array_compound_lit")
+			is.stackOffset -= total
+			is.localVars[tempName] = &Symbol{Name: tempName, Offset: is.stackOffset, Size: total, Type: elemType, ArraySize: count}
+			baseOffset := is.stackOffset
+			for i := 0; i < count; i++ {
+				var value *Operand
+				var err error
+				if i < len(node.Children) {
+					value, err = is.selectExpression(node.Children[i])
+					if err != nil {
+						return nil, err
+					}
+					value = is.convertForHome(value, elemType)
+				} else {
+					value = &Operand{Type: "imm", Value: "0", DataType: elemType}
+				}
+				dst := &Operand{Type: "var", Value: tempName, Offset: baseOffset + i*elemSize, Size: elemSize}
+				is.emit(OpStore, dst, value, nil)
+			}
+			result := is.newTemp()
+			result.DataType = elemType + "*"
+			is.emit(OpLoad, result, &Operand{Type: "addr", Value: tempName, Offset: baseOffset}, nil)
+			return result, nil
+		}
 		// Create temporary struct and initialize fields
 		// Extract struct name from type
 		structType := node.DataType

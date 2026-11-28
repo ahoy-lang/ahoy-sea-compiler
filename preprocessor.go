@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,14 +20,17 @@ type Preprocessor struct {
 	// scanHasMacro check: one hash lookup per identifier instead of two.
 	// Maintained on every define/undef (single-threaded Process path
 	// updates it directly; concurrent Define also locks).
-	macroSet     map[string]struct{}
-	includePaths []string
-	processed    map[string]bool               // Track processed files to avoid cycles
-	dirStack     []string                      // Including-file directories (innermost last)
-	mu           sync.RWMutex                  // For thread-safe define access
-	typedefMap   map[string]*StructDef         // External typedefs from headers
-	structMap    map[string]*StructDef         // External structs from headers
-	functionSigs map[string]*FunctionSignature // Function signatures from headers
+	macroSet map[string]struct{}
+	// noParallelMacros is set on state-free chunks that are already being
+	// processed by an outer worker pool.
+	noParallelMacros bool
+	includePaths     []string
+	processed        map[string]bool               // Track processed files to avoid cycles
+	dirStack         []string                      // Including-file directories (innermost last)
+	mu               sync.RWMutex                  // For thread-safe define access
+	typedefMap       map[string]*StructDef         // External typedefs from headers
+	structMap        map[string]*StructDef         // External structs from headers
+	functionSigs     map[string]*FunctionSignature // Function signatures from headers
 }
 
 type FunctionMacro struct {
@@ -302,7 +306,7 @@ func (p *Preprocessor) parseRaylibHeader() {
 				value = strings.TrimSpace(value)
 
 				// Only add simple numeric or identifier defines
-				if len(value) > 0 && (isNumeric(value) || p.IsDefined(value)) {
+				if len(value) > 0 && (isNumeric(value) || p.isDefinedFast(value)) {
 					p.defines[name] = value
 				}
 			}
@@ -429,10 +433,16 @@ func isNumeric(s string) bool {
 	return true
 }
 
-// Define adds a preprocessor define
+// Define adds a preprocessor define.
 func (p *Preprocessor) Define(name, value string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.defineFast(name, value)
+}
+
+// defineFast is the serial directive path. Public Define keeps the lock for
+// callers that may run concurrently with preprocessing.
+func (p *Preprocessor) defineFast(name, value string) {
 	p.defines[name] = value
 	if p.macroSet == nil {
 		p.macroSet = make(map[string]struct{}, 16)
@@ -455,6 +465,14 @@ func (p *Preprocessor) IsDefined(name string) bool {
 	return ok
 }
 
+// isDefinedFast is for serial directive processing. Macro expansion workers
+// are joined before directives run, so taking the public API's RWMutex here
+// only adds atomic traffic on header-heavy cold compiles.
+func (p *Preprocessor) isDefinedFast(name string) bool {
+	_, defined := p.macroSet[name]
+	return defined
+}
+
 // evaluateIfCondition evaluates a #if condition
 func (p *Preprocessor) evaluateIfCondition(condition string) bool {
 	condition = strings.TrimSpace(condition)
@@ -475,13 +493,13 @@ func (p *Preprocessor) evaluateIfCondition(condition string) bool {
 			closeIdx := strings.Index(rest, ")")
 			if closeIdx > 0 {
 				name := strings.TrimSpace(rest[1:closeIdx])
-				return p.IsDefined(name)
+				return p.isDefinedFast(name)
 			}
 		} else {
 			// Check for defined X
 			parts := strings.Fields(rest)
 			if len(parts) > 0 {
-				return p.IsDefined(parts[0])
+				return p.isDefinedFast(parts[0])
 			}
 		}
 		return false
@@ -504,7 +522,7 @@ func (p *Preprocessor) evaluateIfCondition(condition string) bool {
 	}
 
 	// Try to evaluate as a macro reference
-	if p.IsDefined(condition) {
+	if p.isDefinedFast(condition) {
 		value := p.defines[condition]
 		if value == "0" {
 			return false
@@ -697,7 +715,7 @@ func (t *ppTokens) parseUnary(p *Preprocessor, depth int) (int64, bool) {
 				}
 				name = t.src[start:t.pos]
 			}
-			if p.IsDefined(name) {
+			if p.isDefinedFast(name) {
 				return 1, true
 			}
 			return 0, true
@@ -749,6 +767,402 @@ func seaPPTrace(format string, args ...interface{}) {
 	}
 }
 
+// fastProcess handles the common Ahoy-generated unity shape: the only
+// directives are `#line`/`#pragma` (which Process ignores) and no macro in
+// a code line is defined. It avoids the full per-line directive/macro
+// machinery while producing byte-identical output.
+func (p *Preprocessor) fastProcess(source string, max int) (string, bool) {
+	if strings.Contains(source, "__LINE__") || strings.Contains(source, "__FILE__") {
+		return "", false
+	}
+	// A single scan of raw lines for real directives; generated editor C
+	// has ~36k `#line` lines and only a handful of harmless ones. Iterate
+	// by offsets instead of strings.Split, which allocated a large header
+	// slice in every parallel chunk only to fall back at the first #if.
+	for pos := 0; pos < len(source); {
+		end := strings.IndexByte(source[pos:], '\n')
+		if end < 0 {
+			end = len(source) - pos
+		}
+		raw := source[pos : pos+end]
+		pos += end
+		if pos < len(source) && source[pos] == '\n' {
+			pos++
+		}
+		i := 0
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= len(raw) || raw[i] != '#' {
+			continue
+		}
+		j := i + 1
+		for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t') {
+			j++
+		}
+		rest := raw[j:]
+		if strings.HasPrefix(rest, "line") || strings.HasPrefix(rest, "pragma") {
+			continue
+		}
+		return "", false // real directive: use the full path
+	}
+	lines := joinLogicalLinesSlice(splitCleanedLines(source))
+	var b strings.Builder
+	if len(source) < max {
+		b.Grow(len(source))
+	}
+	for _, line := range lines {
+		if startsWithDirective(line) {
+			continue
+		}
+		if len(p.macroSet) > 0 && p.hasMacroInline(line) {
+			return "", false // a real macro use: full expansion needed
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+		if b.Len() > max {
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+func ppDirective(line string) string {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
+		i++
+	}
+	if i >= len(line) || line[i] != '#' {
+		return ""
+	}
+	i++
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	start := i
+	for i < len(line) && ((line[i] >= 'a' && line[i] <= 'z') || (line[i] >= 'A' && line[i] <= 'Z')) {
+		i++
+	}
+	return line[start:i]
+}
+
+// cloneReadOnly shares the macro/type tables for a suffix that contains no
+// state-changing directives. Each clone has its own mutex and builder state.
+func (p *Preprocessor) cloneReadOnly() *Preprocessor {
+	return &Preprocessor{
+		defines: p.defines, funcMacros: p.funcMacros, macroSet: p.macroSet,
+		includePaths: p.includePaths, processed: p.processed, dirStack: p.dirStack,
+		typedefMap: p.typedefMap, structMap: p.structMap, functionSigs: p.functionSigs,
+		noParallelMacros: true,
+	}
+}
+
+func parallelPPBounds(source string, workers int) [][2]int {
+	target := len(source) / workers
+	if target < 256<<10 {
+		target = 256 << 10
+		workers = len(source) / target
+		if workers < 2 {
+			return nil
+		}
+	}
+	var bounds [][2]int
+	start, next, depth := 0, target, 0
+	for pos := 0; pos < len(source); {
+		end := strings.IndexByte(source[pos:], '\n')
+		if end < 0 {
+			end = len(source) - pos
+		}
+		line := source[pos : pos+end]
+		pos += end
+		if pos < len(source) && source[pos] == '\n' {
+			pos++
+		}
+		switch ppDirective(line) {
+		case "if", "ifdef", "ifndef":
+			depth++
+		case "endif":
+			depth--
+		}
+		if pos >= next && depth == 0 {
+			bounds = append(bounds, [2]int{start, pos})
+			start = pos
+			next += target
+			if len(bounds) == workers-1 {
+				break
+			}
+		}
+	}
+	if depth != 0 || start >= len(source) {
+		return nil
+	}
+	bounds = append(bounds, [2]int{start, len(source)})
+	return bounds
+}
+
+// largestStateFreeGap finds the longest region between macro-state directives
+// (define/undef/include). Both boundaries must be outside conditionals so the
+// region can be split again at balanced #if lines. This handles both old
+// unity files (one large suffix) and newer files with runtime includes after
+// the generated body.
+func largestStateFreeGap(source string) (start, end int, ok bool) {
+	type boundary struct {
+		before int
+		after  int
+		cond   int
+	}
+	type directiveEvent struct {
+		before int
+		after  int
+		delta  int
+		state  bool
+	}
+	var events []directiveEvent
+	add := func(pattern string) {
+		for search := 0; search < len(source); {
+			rel := strings.Index(source[search:], pattern)
+			if rel < 0 {
+				return
+			}
+			hash := search + rel
+			// A directive's '#' must be the first non-whitespace byte on
+			// its physical line. This rejects #if text inside C strings.
+			lineStart := hash - 1
+			for lineStart >= 0 && source[lineStart] != '\n' {
+				lineStart--
+			}
+			lineStart++
+			valid := true
+			for i := lineStart; i < hash; i++ {
+				if source[i] != ' ' && source[i] != '\t' && source[i] != '\r' {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				lineEnd := strings.IndexByte(source[hash:], '\n')
+				if lineEnd < 0 {
+					lineEnd = len(source) - hash
+				} else {
+					lineEnd += hash
+				}
+				next := lineEnd
+				if next < len(source) {
+					next++
+				}
+				switch ppDirective(source[hash:lineEnd]) {
+				case "if", "ifdef", "ifndef":
+					events = append(events, directiveEvent{before: lineStart, after: next, delta: 1})
+				case "endif":
+					events = append(events, directiveEvent{before: lineStart, after: next, delta: -1})
+				case "define", "undef", "include":
+					events = append(events, directiveEvent{before: lineStart, after: next, state: true})
+				}
+			}
+			search = hash + 1
+		}
+	}
+	// Exact spellings cover normal directives. The whitespace forms cover
+	// `# define`, `#  ifdef`, and tab-separated directives without scanning
+	// every generated #line.
+	add("#if")
+	add("#endif")
+	add("#define")
+	add("#undef")
+	add("#include")
+	add("# ")
+	add("#\t")
+	sort.Slice(events, func(i, j int) bool { return events[i].before < events[j].before })
+	var states []boundary
+	cond := 0
+	for _, ev := range events {
+		cond += ev.delta
+		if ev.state {
+			states = append(states, boundary{before: ev.before, after: ev.after, cond: cond})
+		}
+	}
+	best := 256 << 10
+	consider := func(a, b int) {
+		if b-a <= best {
+			return
+		}
+		gap := source[a:b]
+		if strings.Contains(gap, "__LINE__") || strings.Contains(gap, "__FILE__") {
+			return
+		}
+		start, end, best = a, b, b-a
+	}
+	if len(states) == 0 {
+		if cond == 0 {
+			consider(0, len(source))
+		}
+	} else {
+		if states[0].cond == 0 {
+			consider(0, states[0].before)
+		}
+		for i := 0; i+1 < len(states); i++ {
+			if states[i].cond == 0 && states[i+1].cond == 0 {
+				consider(states[i].after, states[i+1].before)
+			}
+		}
+		if cond == 0 && states[len(states)-1].cond == 0 {
+			consider(states[len(states)-1].after, len(source))
+		}
+	}
+	return start, end, best > 256<<10
+}
+
+// fastParts identifies a serial state-changing prefix, a parallel-safe middle,
+// and an optional serial tail shared by the string and token pipelines.
+func (p *Preprocessor) fastParts(source string) (prefix, middle, tail string, bounds [][2]int, ok bool) {
+	const minParallel = 1 << 20
+	if len(source) < minParallel || runtime.GOMAXPROCS(0) < 2 || os.Getenv("SEA_PP_PARALLEL") == "0" {
+		return "", "", "", nil, false
+	}
+	start, end, ok := largestStateFreeGap(source)
+	if !ok {
+		return "", "", "", nil, false
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 24 {
+		workers = 24
+	}
+	bounds = parallelPPBounds(source[start:end], workers)
+	if len(bounds) < 2 {
+		return "", "", "", nil, false
+	}
+	return source[:start], source[start:end], source[end:], bounds, true
+}
+
+// processFast parallelizes the largest state-free region in an Ahoy-generated
+// unity file. Prefix/tail directives run serially; middle chunks start from the
+// same finalized macro table and split only at balanced #if boundaries.
+func (p *Preprocessor) processFast(source string) (string, error) {
+	prefixSource, middle, tailSource, bounds, ok := p.fastParts(source)
+	if !ok {
+		return p.Process(source)
+	}
+	prefix, err := p.Process(prefixSource)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, len(bounds))
+	errs := make([]error, len(bounds))
+	var wg sync.WaitGroup
+	for i, span := range bounds {
+		wg.Add(1)
+		go func(i int, span [2]int) {
+			defer wg.Done()
+			parts[i], errs[i] = p.cloneReadOnly().Process(middle[span[0]:span[1]])
+		}(i, span)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return "", err
+		}
+	}
+	tail, err := p.processFast(tailSource)
+	if err != nil {
+		return "", err
+	}
+	// Process sees each chunk as a complete file, so strings.Split creates
+	// a final empty line at every internal newline boundary. The serial
+	// whole-file path has that empty line only once, at EOF.
+	var out strings.Builder
+	out.Grow(len(source))
+	if prefix != "" {
+		out.WriteString(strings.TrimSuffix(prefix, "\n"))
+	}
+	for i, part := range parts {
+		if (i < len(parts)-1 || tailSource != "") && strings.HasSuffix(part, "\n") {
+			part = strings.TrimSuffix(part, "\n")
+		}
+		out.WriteString(part)
+	}
+	out.WriteString(tail)
+	return out.String(), nil
+}
+
+// processFastTokens pipelines preprocessing and lexing for each parallel
+// middle chunk, avoiding a separate whole-TU lex pass. Chunk lexers stay
+// serial because the outer chunks already occupy the worker pool.
+func (p *Preprocessor) processFastTokens(source string) ([]Token, error) {
+	prefixSource, middle, tailSource, bounds, ok := p.fastParts(source)
+	if !ok {
+		pp, err := p.Process(source)
+		if err != nil {
+			return nil, err
+		}
+		return NewLexer(pp).AllTokens(), nil
+	}
+	prefixPP, err := p.Process(prefixSource)
+	if err != nil {
+		return nil, err
+	}
+	prefixTokens := NewLexer(prefixPP).AllTokens()
+	if n := len(prefixTokens); n > 0 && prefixTokens[n-1].Type == EOF {
+		prefixTokens = prefixTokens[:n-1]
+	}
+	parts := make([][]Token, len(bounds))
+	errs := make([]error, len(bounds))
+	var wg sync.WaitGroup
+	for i, span := range bounds {
+		wg.Add(1)
+		go func(i int, span [2]int) {
+			defer wg.Done()
+			pp, err := p.cloneReadOnly().Process(middle[span[0]:span[1]])
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			toks := NewLexer(pp).allTokensSerial()
+			if n := len(toks); n > 0 && toks[n-1].Type == EOF {
+				toks = toks[:n-1]
+			}
+			parts[i] = toks
+		}(i, span)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	var tailTokens []Token
+	if tailSource != "" {
+		tailTokens, err = p.processFastTokens(tailSource)
+		if err != nil {
+			return nil, err
+		}
+		if n := len(tailTokens); n > 0 && tailTokens[n-1].Type == EOF {
+			tailTokens = tailTokens[:n-1]
+		}
+	}
+	total := len(prefixTokens) + len(tailTokens)
+	for _, toks := range parts {
+		total += len(toks)
+	}
+	if total > 8000000 {
+		total = 8000000
+	}
+	out := make([]Token, 0, total+1)
+	out = append(out, prefixTokens...)
+	for _, toks := range parts {
+		remain := total - len(out)
+		if remain <= 0 {
+			break
+		}
+		if len(toks) > remain {
+			toks = toks[:remain]
+		}
+		out = append(out, toks...)
+	}
+	out = append(out, tailTokens...)
+	out = append(out, Token{Type: EOF})
+	return out, nil
+}
+
 func (p *Preprocessor) Process(source string) (string, error) {
 	// RAM guard: refuse pathological inputs up front instead of growing
 	// toward 40GB. Real TUs: bell.c is 138KB source -> 3.6MB
@@ -758,6 +1172,11 @@ func (p *Preprocessor) Process(source string) (string, error) {
 	const maxPPOutput = 64 << 20
 	if len(source) > maxPPSource {
 		return "", fmt.Errorf("preprocessor input too large (%d bytes, limit %d): possible include loop", len(source), maxPPSource)
+	}
+	if os.Getenv("SEA_PP_NOFAST") == "" {
+		if out, ok := p.fastProcess(source, maxPPOutput); ok {
+			return out, nil
+		}
 	}
 	lines := joinLogicalLinesSlice(splitCleanedLines(source))
 	var result strings.Builder
@@ -790,6 +1209,9 @@ func (p *Preprocessor) Process(source string) (string, error) {
 			result.WriteByte('\n')
 		} else {
 			workers := runtime.GOMAXPROCS(0)
+			if p.noParallelMacros {
+				workers = 1
+			}
 			if workers > len(pending) {
 				workers = len(pending)
 			}
@@ -801,7 +1223,11 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				wg.Add(1)
 				go func(w, lo, hi int) {
 					defer wg.Done()
-					var b []byte
+					need := hi - lo
+					for _, line := range pending[lo:hi] {
+						need += len(line)
+					}
+					b := make([]byte, 0, need)
 					for _, line := range pending[lo:hi] {
 						b = append(b, p.expandMacros(line)...)
 						b = append(b, '\n')
@@ -961,7 +1387,6 @@ func (p *Preprocessor) Process(source string) (string, error) {
 								fmt.Fprintf(os.Stderr, "MACRO %s(%v) = %q\n", name, params, body)
 							}
 							seaPPTrace("definemacro %q(%v)", name, params)
-							p.mu.Lock()
 							p.funcMacros[name] = &FunctionMacro{
 								Params: params,
 								Body:   body,
@@ -970,7 +1395,6 @@ func (p *Preprocessor) Process(source string) (string, error) {
 								p.macroSet = make(map[string]struct{}, 16)
 							}
 							p.macroSet[name] = struct{}{}
-							p.mu.Unlock()
 							continue
 						}
 					}
@@ -984,7 +1408,7 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				}
 
 				seaPPTrace("define %q = %q", name, value)
-				p.Define(name, value)
+				p.defineFast(name, value)
 				// Don't output the #define itself
 
 			case "#ifdef":
@@ -993,7 +1417,7 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				}
 
 				name := directive[1]
-				active := condStack[len(condStack)-1].active && p.IsDefined(name)
+				active := condStack[len(condStack)-1].active && p.isDefinedFast(name)
 				condStack = append(condStack, condState{active: active, taken: active})
 
 			case "#ifndef":
@@ -1002,8 +1426,8 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				}
 
 				name := directive[1]
-				active := condStack[len(condStack)-1].active && !p.IsDefined(name)
-				seaPPTrace("ifndef@%d %s defined=%v -> active=%v", i+1, name, p.IsDefined(name), active)
+				active := condStack[len(condStack)-1].active && !p.isDefinedFast(name)
+				seaPPTrace("ifndef@%d %s defined=%v -> active=%v", i+1, name, p.isDefinedFast(name), active)
 				condStack = append(condStack, condState{active: active, taken: active})
 
 			case "#else":
@@ -1060,11 +1484,9 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				}
 
 				name := directive[1]
-				p.mu.Lock()
 				delete(p.defines, name)
 				delete(p.funcMacros, name)
 				delete(p.macroSet, name)
-				p.mu.Unlock()
 
 			case "#pragma":
 				// Ignore pragmas
@@ -1609,7 +2031,7 @@ func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
 					value = stripDefineComment(strings.Join(directive[2:], " "))
 				}
 
-				p.Define(name, value)
+				p.defineFast(name, value)
 				// Don't output the #define itself
 
 			case "#ifdef":
@@ -1618,7 +2040,7 @@ func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
 				}
 
 				name := directive[1]
-				active := condStack[len(condStack)-1].active && p.IsDefined(name)
+				active := condStack[len(condStack)-1].active && p.isDefinedFast(name)
 				condStack = append(condStack, condState{active: active, taken: active})
 
 			case "#ifndef":
@@ -1627,7 +2049,7 @@ func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
 				}
 
 				name := directive[1]
-				active := condStack[len(condStack)-1].active && !p.IsDefined(name)
+				active := condStack[len(condStack)-1].active && !p.isDefinedFast(name)
 				condStack = append(condStack, condState{active: active, taken: active})
 
 			case "#else":
@@ -1747,12 +2169,12 @@ func (p *Preprocessor) expandMacros(line string) string {
 	const maxExpandedLine = 64 << 10
 	result := line
 	for iter := 0; iter < 50; iter++ {
-		next, changed := p.expandPass(result)
+		next, again := p.expandPass(result)
 		result = next
 		if len(result) > maxExpandedLine {
 			return result[:maxExpandedLine]
 		}
-		if !changed {
+		if !again {
 			break
 		}
 	}
@@ -1829,6 +2251,7 @@ func (p *Preprocessor) expandPass(line string) (string, bool) {
 	b.Grow(len(line) + 8)
 	i := 0
 	changed := false
+	again := false
 	for i < len(line) {
 		c := line[i]
 		if c == '"' || c == '\'' {
@@ -1872,6 +2295,9 @@ func (p *Preprocessor) expandPass(line string) (string, bool) {
 				b.WriteString(expansion)
 				i = next
 				changed = true
+				if p.hasMacroInline(expansion) {
+					again = true
+				}
 				continue
 			}
 			// not an invocation; emit name as-is
@@ -1882,6 +2308,9 @@ func (p *Preprocessor) expandPass(line string) (string, bool) {
 		if val, ok := p.defines[name]; ok {
 			b.WriteString(val)
 			changed = true
+			if p.hasMacroInline(val) {
+				again = true
+			}
 			continue
 		}
 		b.WriteString(name)
@@ -1889,7 +2318,7 @@ func (p *Preprocessor) expandPass(line string) (string, bool) {
 	if !changed {
 		return line, false
 	}
-	return b.String(), true
+	return b.String(), again
 }
 
 // substituteCall expands a function-like macro invocation whose '(' is at

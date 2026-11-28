@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,12 +42,17 @@ type tpArray struct {
 	off, elem, total int
 	sym              string // non-empty for BSS-backed (static) arrays
 	ty               CType  // element type (float vs int matters at 4 bytes)
+	dims             int    // >1 for multi-dim rows
 }
 
 // tpArrayPtrName names the decayed pointer to an array's element. Size alone
 // cannot distinguish float* from int*; use the stored element type when the
 // array is one-dimensional, falling back to the size encoding for rows.
 func tpArrayPtrName(a *tpArray) string {
+	if a != nil && a.dims > 1 && a.ty.Name != "" {
+		base := strings.TrimSuffix(a.ty.Name, "*")
+		return base + "*" + strconv.Itoa(a.elem)
+	}
 	if a != nil && a.ty.Name != "" && a.ty.Size == a.elem {
 		return strings.TrimSuffix(a.ty.Name, "*") + "*"
 	}
@@ -61,6 +67,12 @@ func tpArrayPtrName(a *tpArray) string {
 // so text[l] must stride by 512, not by the char width.
 func tpArrayMemberStride(mty CType, mdims []int) int {
 	et := mty.Size
+	if mty.IsPtr {
+		// An array of POINTERS has 8-byte elements regardless of the
+		// pointee's size (AhoySeaArenaSlots.slot[4] indexes in 8-byte
+		// steps; using sizeof(*slot) corrupted the arena slot table).
+		et = 8
+	}
 	if et <= 0 {
 		et = 1
 	}
@@ -73,6 +85,16 @@ func tpArrayMemberStride(mty CType, mdims []int) int {
 		et = 1
 	}
 	return et
+}
+
+func (t *tpCompiler) globalArrayPtrName(name string, elem int) string {
+	// Keep the element spelling so an array-of-struct element can be
+	// resolved for `.member` after indexing (and 2-D rows don't decay
+	// to a scalar of the same byte width).
+	if base := t.globalArrTypes[name]; base != "" {
+		return base + "*" + strconv.Itoa(elem)
+	}
+	return tpPtrName(elem)
 }
 
 func tpPtrName(elem int) string {
@@ -91,6 +113,13 @@ func tpPtrName(elem int) string {
 }
 
 func tpElemSize(sp *SPass, name string, def int) int {
+	// `base*<size>` encodes a multi-dim row pointer: the row stride is the
+	// suffix, the base spelling is the element type after the next index.
+	if k := strings.LastIndex(name, "*"); k > 0 {
+		if n, err := strconv.Atoi(name[k+1:]); err == nil && n > 0 {
+			return n
+		}
+	}
 	if strings.HasPrefix(name, "struct*") {
 		if n, err := strconv.Atoi(strings.TrimPrefix(name, "struct*")); err == nil {
 			return n
@@ -125,23 +154,26 @@ func tpElemSize(sp *SPass, name string, def int) int {
 }
 
 type tpCompiler struct {
-	toks          []Token
-	pos           int
-	sp            *SPass
-	f             *funcState
-	glob          map[string]*Symbol
-	callCounts    map[string]int // how many times name( appears in the TU
-	arrayLocals   map[string]*tpArray
-	definedFuncs  map[string]bool
-	definedRets   map[string]CType       // return types of TU-defined functions (for sret at call sites)
-	indirectSret  int                    // struct-return size for a pending cast fn-pointer call
-	fnPtrArgTypes []CType                // parameter types from a pending cast fn-pointer signature
-	xmmWantF64    []bool                 // per-XMM-arg: promote float to double
-	globalArrays  map[string]int         // global array name -> element size
-	globalSizes   map[string]int         // global array name -> total storage (BSS sizing)
-	staticLocals  map[string]staticLocal // function-static locals (allocated in BSS, stable address)
-	allToks       []Token                // full TU token stream (sub-slices used during parsing)
-	parallel      int                    // worker count for per-function compile; 0/1 = sequential
+	toks           []Token
+	pos            int
+	sp             *SPass
+	f              *funcState
+	glob           map[string]*Symbol
+	callCounts     map[string]int // how many times name( appears in the TU
+	arrayLocals    map[string]*tpArray
+	definedFuncs   map[string]bool
+	definedRets    map[string]CType       // return types of TU-defined functions (for sret at call sites)
+	indirectSret   int                    // struct-return size for a pending cast fn-pointer call
+	indirectRet    CType                  // cast fn-pointer return type for the next callValue
+	noWrapperSkip  bool                   // lvalueAddr must not eat enclosing )
+	fnPtrArgTypes  []CType                // parameter types from a pending cast fn-pointer signature
+	xmmWantF64     []bool                 // per-XMM-arg: promote float to double
+	globalArrays   map[string]int         // global array name -> element (row) size
+	globalSizes    map[string]int         // global array name -> total storage (BSS sizing)
+	globalArrTypes map[string]string      // multi-dim global array -> element spelling
+	staticLocals   map[string]staticLocal // function-static locals (allocated in BSS, stable address)
+	allToks        []Token                // full TU token stream (sub-slices used during parsing)
+	parallel       int                    // worker count for per-function compile; 0/1 = sequential
 }
 
 func (t *tpCompiler) cur() Token {
@@ -916,7 +948,7 @@ func (t *tpCompiler) stmt() error {
 			// Skip leading '(' / '*' until we reach the cast's '(' + IDENT.
 			for t.pos+1 < len(t.toks) &&
 				(t.at(LPAREN) || t.at(STAR)) &&
-				!(t.at(LPAREN) && t.toks[t.pos+1].Type == IDENTIFIER) {
+				!(t.at(LPAREN) && (t.toks[t.pos+1].Type == IDENTIFIER || isTypeTokenVerb(t.toks[t.pos+1].Type))) {
 				t.pos++
 			}
 		}
@@ -1175,12 +1207,26 @@ func (t *tpCompiler) stmt() error {
 			} else {
 				t.pos++
 				release := f.reserveScratch(addr.RegBase)
+				// A call in the RHS clobbers caller-saved registers even
+				// when they are reserved from the scratch dispenser. Save
+				// the computed lvalue address explicitly (Ahoy's float
+				// statement expressions call ahoy_asin in the RHS).
+				callerSaved := addr.RegBase >= 0 && addr.RegBase != REG_RBP && addr.RegBase != REG_RSP
+				if callerSaved {
+					f.encPush(addr.RegBase)
+				}
 				val, err := t.expr(0)
 				if err != nil {
+					if callerSaved {
+						f.encPop(addr.RegBase)
+					}
 					release()
 					return err
 				}
 				val = f.exSpill(val)
+				if callerSaved {
+					f.encPop(addr.RegBase)
+				}
 				release()
 				ea := addr
 				ea.Size = esize
@@ -1284,6 +1330,15 @@ func (t *tpCompiler) stmt() error {
 
 // looksLikeCast reports whether the tokens from the current position (just
 // after `(`) up to the matching `)` form a type spelling.
+func isTypeTokenVerb(ty TokenType) bool {
+	switch ty {
+	case INT, VOID, CHAR_KW, FLOAT, DOUBLE, UNSIGNED, SIGNED, LONG, SHORT,
+		STRUCT, UNION, ENUM, CONST, STATIC:
+		return true
+	}
+	return false
+}
+
 func (t *tpCompiler) looksLikeCast() bool {
 	// A cast is `( type-keywords (star)* )` or `( type (*)(params) )`.
 	// Multiple type keywords are normal C: (unsigned int), (long long),
@@ -1357,7 +1412,7 @@ func (t *tpCompiler) looksLikeCast() bool {
 }
 
 func (t *tpCompiler) isDeclStart() bool {
-	if t.at(STATIC) || t.at(CONST) || t.at(STRUCT) || t.at(UNION) || t.at(ENUM) {
+	if t.at(STATIC) || t.at(CONST) || t.at(STRUCT) || t.at(UNION) || t.at(ENUM) || t.at(TYPEDEF) {
 		return true
 	}
 	if _, ok := tpTypeFromToken(t.cur().Type); ok {
@@ -1567,7 +1622,7 @@ func (t *tpCompiler) tpDeclArray(name string, ty CType, isStatic bool) error {
 		}
 		ety := ty
 		ety.Size = elemSize
-		t.arrayLocals[name] = &tpArray{off: 0, elem: elemSize, total: totalSize, sym: mangled, ty: ety}
+		t.arrayLocals[name] = &tpArray{off: 0, elem: elemSize, total: totalSize, sym: mangled, ty: ety, dims: dimIdx}
 		if t.lex(ASSIGN) {
 			t.skipToSemicolon()
 			return nil // skipToSemicolon consumed the separator
@@ -1580,7 +1635,7 @@ func (t *tpCompiler) tpDeclArray(name string, ty CType, isStatic bool) error {
 	}
 	ety := ty
 	ety.Size = elemSize
-	t.arrayLocals[name] = &tpArray{off: baseOff, elem: elemSize, total: totalSize, ty: ety}
+	t.arrayLocals[name] = &tpArray{off: baseOff, elem: elemSize, total: totalSize, ty: ety, dims: dimIdx}
 	f.locals[name] = &LocalVar{Name: name, Type: CType{Name: "ptr", Size: 8, IsPtr: true}, Offset: baseOff}
 	if t.lex(ASSIGN) {
 		if t.at(LBRACE) {
@@ -1639,6 +1694,16 @@ func (t *tpCompiler) tpDeclArray(name string, ty CType, isStatic bool) error {
 }
 
 func (t *tpCompiler) stmtDecl() error {
+	declIdx := t.pos
+	// Block-scope typedefs declare no storage and emit no code. Skip the
+	// declaration to its terminating semicolon (Ahoy's array release
+	// helper has one inside a function body).
+	if t.at(TYPEDEF) {
+		for t.pos < len(t.toks) && t.toks[t.pos].Type != SEMICOLON && t.toks[t.pos].Type != EOF {
+			t.pos++
+		}
+		return t.expect(SEMICOLON)
+	}
 	isStatic := t.at(STATIC)
 	// Anonymous struct/union in a block: `union { double d; intptr_t i; } v;`
 	// tpTypeName requires a tag name; skip the body and model the value as
@@ -1659,8 +1724,25 @@ func (t *tpCompiler) stmtDecl() error {
 		}
 		name := t.cur().Lexeme
 		t.pos++
-		off := t.f.allocSlot(8)
-		t.f.locals[name] = &LocalVar{Name: name, Type: CType{Name: "int", Size: 8}, Offset: off}
+		ty := CType{Name: "int", Size: 8}
+		// Find the declarator token index (same index used by the
+		// sequential anonymous-aggregate scan).
+		dd, dep := declIdx+2, 1
+		for dd < len(t.toks) && dep > 0 {
+			if t.toks[dd].Type == LBRACE {
+				dep++
+			} else if t.toks[dd].Type == RBRACE {
+				dep--
+			}
+			dd++
+		}
+		if syn := t.sp.anonAggNames[dd]; syn != "" {
+			if def := t.sp.structs[syn]; def != nil {
+				ty = CType{Name: syn, Size: max(def.Size, 1)}
+			}
+		}
+		off := t.f.allocSlot(max(ty.Size, 1))
+		t.f.locals[name] = &LocalVar{Name: name, Type: ty, Offset: off}
 		if t.lex(ASSIGN) {
 			if t.at(LBRACE) {
 				t.initCompound(Addr{RegBase: REG_RBP, Disp: off, Index: -1, Scale: 1, Size: 8}, "", 8)
@@ -1763,17 +1845,31 @@ func (t *tpCompiler) stmtDecl() error {
 declarators:
 	// Comma-separated declarators: `int a = 1, b = 2;` (`*p` also allowed).
 	for t.lex(COMMA) {
+		stars := 0
 		for t.lex(STAR) {
+			stars++
 		}
 		if !t.at(IDENTIFIER) {
 			return fmt.Errorf("%w: declarator after comma", errTokenUnsupported)
 		}
 		nm := t.cur().Lexeme
 		t.pos++
+		// `float data[129], *p;` — the pointer declarator must be a
+		// pointer, not a 4-byte float (scanline2[i] indexed the wrong
+		// base and fell back to AST).
+		pty := ty
+		if stars > 0 {
+			base := strings.TrimSuffix(ty.Name, "*")
+			pty = CType{Name: base + strings.Repeat("*", stars), Size: 8, IsPtr: true}
+		}
+		oldTy := ty
+		ty = pty
 		if t.at(LBRACKET) {
 			if err := t.tpDeclArray(nm, ty, isStatic); err != nil {
+				ty = oldTy
 				return err
 			}
+			ty = oldTy
 			continue
 		}
 		a2, _ := allocOne(nm)
@@ -1792,6 +1888,7 @@ declarators:
 				t.storeLValue(a2, v)
 			}
 		}
+		ty = oldTy
 	}
 	return t.expect(SEMICOLON)
 }
@@ -2198,6 +2295,12 @@ func (t *tpCompiler) stmtExpr() (SVal, error) {
 		return SVal{}, fmt.Errorf("%w: stmt expr {", errTokenUnsupported)
 	}
 	for {
+		if t.at(SEMICOLON) {
+			// Empty statement (Ahoy codegen emits a trailing `;` before
+			// the closing `}` of some statement expressions).
+			t.pos++
+			continue
+		}
 		if t.at(RBRACE) || t.at(EOF) {
 			// GCC allows a statement expression whose last item is a
 			// statement (`({ x = 1; })`) — it has type void. Ahoy's codegen
@@ -2866,7 +2969,9 @@ func (t *tpCompiler) shortCircuit(l SVal, ty TokenType, prec int) (SVal, error) 
 	if err != nil {
 		return SVal{}, err
 	}
-	rb := f.materialize(rhs)
+	// The RHS may be a float compare (XMM) or an in-memory flag; convert
+	// it to a 0/1 integer first, as the AST backend's exBool does.
+	rb := f.materialize(f.exBool(rhs))
 	if rb.Kind != KReg {
 		return SVal{}, fmt.Errorf("%w: logical rhs non-reg", errTokenUnsupported)
 	}
@@ -2976,8 +3081,33 @@ func (t *tpCompiler) initCompound(slot Addr, sname string, size int) {
 
 // tpStructName extracts a bare struct/union name usable with structMemberOff
 // from a CType.Name spelling (e.g. "struct Foo", "Foo", "struct Foo*").
+func sortedStructNames(sp *SPass) []string {
+	out := make([]string, 0, len(sp.structs))
+	for n := range sp.structs {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// tpRowPtrName names a pointer to an array row, preserving the element
+// spelling so a following `.member` resolves against the right struct.
+func tpRowPtrName(mty CType, et int) string {
+	base := strings.TrimSpace(mty.Name)
+	if base == "" {
+		return tpPtrName(et)
+	}
+	return base + "*" + strconv.Itoa(et)
+}
+
 func tpStructName(sp *SPass, ct CType) (string, bool) {
 	name := ct.Name
+	// `base*<bytes>` is a row pointer; drop the byte suffix first.
+	if k := strings.LastIndex(name, "*"); k > 0 {
+		if _, err := strconv.Atoi(name[k+1:]); err == nil {
+			name = name[:k]
+		}
+	}
 	// Strip trailing pointer stars.
 	for strings.HasSuffix(name, "*") {
 		name = strings.TrimSpace(name[:len(name)-1])
@@ -3001,7 +3131,7 @@ func (t *tpCompiler) postfixMembersWith(v SVal, members []string, arrows []bool)
 		if !mok {
 			// Fallback: find a struct that has this member (type info lost
 			// through assignments). Member names are distinctive enough.
-			for sn := range f.sp.structs {
+			for _, sn := range sortedStructNames(f.sp) {
 				if o, sz, ty, d, found := memMemberInfo(f.sp, sn, member); found {
 					if !ok {
 						sname = sn
@@ -3055,7 +3185,7 @@ func (t *tpCompiler) postfixMembersWith(v SVal, members []string, arrows []bool)
 			r := f.scratchReg()
 			f.encLeaRegMem(r, base)
 			et := tpArrayMemberStride(mty, mdims)
-			v = SVal{Kind: KReg, Type: CType{Name: tpPtrName(et), Size: 8, IsPtr: true}, Reg: r}
+			v = SVal{Kind: KReg, Type: CType{Name: tpRowPtrName(mty, et), Size: 8, IsPtr: true}, Reg: r}
 		} else {
 			v = SVal{Kind: KMem, Type: mty, Mem: base}
 		}
@@ -3107,6 +3237,18 @@ func (t *tpCompiler) lvalueIsAssign() bool {
 // loading the final value. Returns the address and element size.
 func (t *tpCompiler) lvalueAddr() (Addr, int, error) {
 	f := t.f
+	// Wrapper parens around an lvalue (`&((*step)->next)`). The inner
+	// chain may consume its own closing paren when a member op follows,
+	// so the optional lex here only handles the outer wrapper.
+	if t.at(LPAREN) && !t.looksLikeCast() {
+		t.pos++
+		addr, sz, err := t.lvalueAddr()
+		if err != nil {
+			return Addr{}, 0, err
+		}
+		t.lex(RPAREN)
+		return addr, sz, nil
+	}
 	var cur SVal
 	fromDeref := false
 	// Leading dereference: `*p = v`, `*p.member = v`, `(*f()) = v`.
@@ -3200,7 +3342,7 @@ func (t *tpCompiler) lvalueAddr() (Addr, int, error) {
 			// Global array decays to its base address (RIP-relative symbol).
 			r := f.scratchReg()
 			f.encLeaRegMem(r, Addr{Sym: name, RegBase: -1, Index: -1, Scale: 1, Size: 8})
-			bty = CType{Name: tpPtrName(elem), Size: 8, IsPtr: true}
+			bty = CType{Name: t.globalArrayPtrName(name, elem), Size: 8, IsPtr: true}
 			cur = SVal{Kind: KReg, Type: bty, Reg: r}
 		} else if _, isStruct := tpStructName(f.sp, bty); isStruct && !bty.IsPtr {
 			cur = SVal{Kind: KMem, Type: bty, Mem: baddr}
@@ -3220,7 +3362,9 @@ func (t *tpCompiler) lvalueAddr() (Addr, int, error) {
 		if t.at(RPAREN) && t.pos+1 < len(t.toks) {
 			nt := t.toks[t.pos+1].Type
 			if nt == DOT || nt == ARROW || nt == LBRACKET || isAssignToken(nt) {
-				t.pos++
+				if !t.noWrapperSkip {
+					t.pos++
+				}
 			}
 		}
 		// Member chain.
@@ -3236,13 +3380,14 @@ func (t *tpCompiler) lvalueAddr() (Addr, int, error) {
 			sname, sok := tpStructName(f.sp, cur.Type)
 			off, size, mok := 0, 0, false
 			var mty CType
+			var mdims []int
 			if sok {
-				off, size, mty, _, mok = memMemberInfo(f.sp, sname, member)
+				off, size, mty, mdims, mok = memMemberInfo(f.sp, sname, member)
 			}
 			if !mok {
-				for sn := range f.sp.structs {
-					if o, sz, ty, _, found := memMemberInfo(f.sp, sn, member); found {
-						off, size, mty, mok = o, sz, ty, true
+				for _, sn := range sortedStructNames(f.sp) {
+					if o, sz, ty, d, found := memMemberInfo(f.sp, sn, member); found {
+						off, size, mty, mdims, mok = o, sz, ty, d, true
 						break
 					}
 				}
@@ -3273,6 +3418,19 @@ func (t *tpCompiler) lvalueAddr() (Addr, int, error) {
 				a.Disp += off
 				a.Size = size
 				cur = SVal{Kind: KMem, Type: mty, Mem: a}
+			}
+			if len(mdims) > 0 {
+				// Array member: decay to the address of its first row.
+				// tpArrayMemberStride handles arrays of pointers (8-byte
+				// elements, not sizeof(pointee)).
+				et := tpArrayMemberStride(mty, mdims)
+				r := f.scratchReg()
+				if cur.Kind == KMem {
+					f.encLeaRegMem(r, cur.Mem)
+				} else {
+					f.encMovRegReg(r, cur.Reg, 8)
+				}
+				cur = SVal{Kind: KReg, Type: CType{Name: tpRowPtrName(mty, et), Size: 8, IsPtr: true}, Reg: r}
 			}
 		}
 		// Subscript chain: `base[i][j]...`.
@@ -3311,6 +3469,12 @@ func (t *tpCompiler) lvalueAddr() (Addr, int, error) {
 			if im.Kind != KReg {
 				return Addr{}, 0, fmt.Errorf("%w: lvalue idx", errTokenUnsupported)
 			}
+			// Negative indexes (`de[-1]`) are 4-byte signed constants;
+			// movl zero-extends them to 0xffffffff, which would ADD ~4GB
+			// instead of subtracting 1. Sign-extend before scaling.
+			if idx.Type.Size > 0 && idx.Type.Size < 8 && idx.Type.Signed {
+				f.encMovExtend(im.Reg, im.Reg, idx.Type.Size, 8, true)
+			}
 			release := f.reserveScratch(baseReg, im.Reg)
 			addrReg := f.scratchReg()
 			f.encMovRegReg(addrReg, baseReg, 8)
@@ -3333,7 +3497,17 @@ func (t *tpCompiler) lvalueAddr() (Addr, int, error) {
 			// `items[i].next`) can resolve the struct layout.
 			elemName := "ptr"
 			if baseName := cur.Type.Name; baseName != "" && baseName != "ptr" {
-				elemName = strings.TrimSuffix(baseName, "*")
+				if k := strings.LastIndex(baseName, "*"); k > 0 {
+					if _, err := strconv.Atoi(baseName[k+1:]); err == nil {
+						// `struct Foo*148`: row/array pointer with a
+						// byte-size suffix; keep the element spelling.
+						elemName = baseName[:k]
+					} else {
+						elemName = strings.TrimSuffix(baseName, "*")
+					}
+				} else {
+					elemName = baseName
+				}
 			}
 			cur = SVal{Kind: KReg, Type: CType{Name: elemName, Size: elem, IsPtr: true}, Reg: addrReg}
 			_ = elem
@@ -3406,6 +3580,9 @@ func (t *tpCompiler) storeIndexed(name string) error {
 	im := f.materialize(idx)
 	if im.Kind != KReg {
 		return fmt.Errorf("%w: index store idx", errTokenUnsupported)
+	}
+	if idx.Type.Size > 0 && idx.Type.Size < 8 && idx.Type.Signed {
+		f.encMovExtend(im.Reg, im.Reg, idx.Type.Size, 8, true)
 	}
 	release := f.reserveScratch(baseReg, im.Reg)
 	addr := f.scratchReg()
@@ -3482,6 +3659,9 @@ func (t *tpCompiler) postfixIndex(v SVal) (SVal, error) {
 		if im.Kind != KReg {
 			return SVal{}, fmt.Errorf("%w: index idx non-reg", errTokenUnsupported)
 		}
+		if idx.Type.Size > 0 && idx.Type.Size < 8 && idx.Type.Signed {
+			f.encMovExtend(im.Reg, im.Reg, idx.Type.Size, 8, true)
+		}
 		// addrReg: reserve base + idx so the computed address reg differs.
 		release := f.reserveScratch(baseReg, im.Reg)
 		addr := f.scratchReg()
@@ -3501,7 +3681,15 @@ func (t *tpCompiler) postfixIndex(v SVal) (SVal, error) {
 		f.encALURegReg("add", addr, scale)
 		release()
 		elemAddr := Addr{RegBase: addr, Index: -1, Scale: 1, Size: elemSize}
-		if rawElem > 8 {
+		// `base*<bytes>` names a multi-dim row even when the row is 8
+		// bytes (e.g. float[2]); indexing once must yield its ADDRESS.
+		rowPtr := false
+		if k := strings.LastIndex(v.Type.Name, "*"); k > 0 {
+			if _, err := strconv.Atoi(v.Type.Name[k+1:]); err == nil {
+				rowPtr = true
+			}
+		}
+		if rawElem > 8 || rowPtr {
 			// Large array element (e.g. char[256] row of a 2D global array,
 			// or a struct in an array): decay to a POINTER to the element
 			// (its address in addrReg), NOT a KMem that would load the
@@ -3509,8 +3697,15 @@ func (t *tpCompiler) postfixIndex(v SVal) (SVal, error) {
 			// pointee type name so a following `.member` resolves against
 			// the right struct (e.g. p->attr[0].xform).
 			elemName := "char"
-			if v.Type.IsPtr && strings.HasSuffix(v.Type.Name, "*") {
-				elemName = strings.TrimSpace(strings.TrimSuffix(v.Type.Name, "*"))
+			if v.Type.IsPtr {
+				if k := strings.LastIndex(v.Type.Name, "*"); k > 0 {
+					if _, err := strconv.Atoi(v.Type.Name[k+1:]); err == nil {
+						// `float*12`: row pointer, element type is the prefix.
+						elemName = strings.TrimSpace(v.Type.Name[:k])
+					} else if strings.HasSuffix(v.Type.Name, "*") {
+						elemName = strings.TrimSpace(strings.TrimSuffix(v.Type.Name, "*"))
+					}
+				}
 				if elemName == "" {
 					elemName = "char"
 				}
@@ -3569,7 +3764,7 @@ func (t *tpCompiler) postfixMembers(v SVal) (SVal, error) {
 		if !mok {
 			// Fallback: find a struct that has this member (type info lost
 			// through assignments). Member names are distinctive enough.
-			for sn := range f.sp.structs {
+			for _, sn := range sortedStructNames(f.sp) {
 				if o, sz, ty, d, found := memMemberInfo(f.sp, sn, member); found {
 					if !ok {
 						sname = sn
@@ -3624,7 +3819,7 @@ func (t *tpCompiler) postfixMembers(v SVal) (SVal, error) {
 			r := f.scratchReg()
 			f.encLeaRegMem(r, base)
 			et := tpArrayMemberStride(mty, mdims)
-			v = SVal{Kind: KReg, Type: CType{Name: tpPtrName(et), Size: 8, IsPtr: true}, Reg: r}
+			v = SVal{Kind: KReg, Type: CType{Name: tpRowPtrName(mty, et), Size: 8, IsPtr: true}, Reg: r}
 		} else {
 			v = SVal{Kind: KMem, Type: mty, Mem: base}
 			// `obj.field++` inside an index (`arr->data[arr->size++]`):
@@ -3738,6 +3933,30 @@ func (t *tpCompiler) unary() (SVal, error) {
 		}
 		if t.lex(LPAREN) {
 			save := t.pos
+			// `sizeof(*ptr)` is the POINTEE size, not the 8-byte pointer.
+			// Without this, memset(t, 0, sizeof(*t)) zeroes only 8 bytes
+			// and leaves the rest of a struct uninitialised (shader
+			// translator corruption).
+			if t.at(STAR) {
+				p := t.pos + 1
+				if p < len(t.toks) && t.toks[p].Type == IDENTIFIER &&
+					p+1 < len(t.toks) && t.toks[p+1].Type == RPAREN {
+					if _, pty, ok := t.localAddr(t.toks[p].Lexeme); ok && pty.IsPtr {
+						base := strings.TrimSpace(strings.TrimSuffix(pty.Name, "*"))
+						sz := 0
+						if sd, ok := f.sp.structs[base]; ok {
+							sz = sd.Size
+						} else if ct, ok := ctypeOf(base, f.sp); ok {
+							sz = ct.Size
+						}
+						if sz <= 0 {
+							sz = 8
+						}
+						t.pos = p + 2
+						return SVal{Kind: KConst, Type: exIntTy, Imm: strconv.Itoa(sz)}, nil
+					}
+				}
+			}
 			// Bare struct/typedef name: consult the struct table directly
 			// (ctypeOf does not resolve every typedef spelling).
 			if t.at(IDENTIFIER) {
@@ -3746,7 +3965,10 @@ func (t *tpCompiler) unary() (SVal, error) {
 				// the 8-byte pointer used to address it. This matters for
 				// idioms like `snprintf(buf, sizeof(buf), ...)`.
 				if t.arrayLocals != nil {
-					if a, ok := t.arrayLocals[nm]; ok {
+					// Only `sizeof(arr)` gets the total-size shortcut;
+					// `sizeof(arr[i])` must fall through to the balanced
+					// skip so the `[i]` tokens aren't left dangling.
+					if a, ok := t.arrayLocals[nm]; ok && t.pos+1 < len(t.toks) && t.toks[t.pos+1].Type == RPAREN {
 						t.pos++
 						t.lex(RPAREN)
 						return SVal{Kind: KConst, Type: exIntTy, Imm: strconv.Itoa(a.total)}, nil
@@ -3827,15 +4049,20 @@ func (t *tpCompiler) unary() (SVal, error) {
 		if err != nil {
 			return SVal{}, err
 		}
-		// Postfix []/. bind tighter than unary ! in C: `!p[0]` == `!(p[0])`.
-		// Apply postfix to the operand before negating.
-		v, err = t.postfixMembers(v)
-		if err != nil {
-			return SVal{}, err
-		}
-		v, err = t.postfixIndex(v)
-		if err != nil {
-			return SVal{}, err
+		// Postfix []/. bind tighter than unary ! in C: `!p[0]` ==
+		// `!(p[0])`. Apply the FULL interleaved postfix chain before
+		// negating; applying members before indexes left a trailing
+		// `.field` for the enclosing expression, which then dereferenced
+		// the boolean result (`!arr[h].used` read from address 0/1).
+		for t.at(DOT) || t.at(ARROW) || t.at(LBRACKET) {
+			if t.at(DOT) || t.at(ARROW) {
+				v, err = t.postfixMembers(v)
+			} else {
+				v, err = t.postfixIndex(v)
+			}
+			if err != nil {
+				return SVal{}, err
+			}
 		}
 		b := f.exBool(v)
 		m := f.materialize(b)
@@ -3890,7 +4117,12 @@ func (t *tpCompiler) unary() (SVal, error) {
 				t.toks[t.pos+1].Type == LBRACKET)
 		var addr Addr
 		if hasChain {
+			// `&p[i]->field`: a `)` after the index belongs to an
+			// enclosing expression, not to this lvalue chain.
+			saved := t.noWrapperSkip
+			t.noWrapperSkip = true
 			a, _, aerr := t.lvalueAddr()
+			t.noWrapperSkip = saved
 			if aerr != nil {
 				return SVal{}, aerr
 			}
@@ -3982,6 +4214,31 @@ func (t *tpCompiler) unary() (SVal, error) {
 		// Indirect call: `(*fp)(args)` — call through a function pointer.
 		// Require a `(` after the `)`: otherwise `(*buf)[i]` is a deref
 		// followed by indexing, not a call.
+		// `(*na)++` / `(*na)--`: resolve the lvalue chain before the generic
+		// LPAREN path loads the value and loses its address.
+		if t.at(STAR) && t.pos+3 < len(t.toks) && t.toks[t.pos+1].Type == IDENTIFIER &&
+			t.toks[t.pos+2].Type == RPAREN &&
+			(t.toks[t.pos+3].Type == INC || t.toks[t.pos+3].Type == DEC) {
+			addr, esz, aerr := t.lvalueAddr()
+			if aerr != nil {
+				return SVal{}, aerr
+			}
+			t.lex(RPAREN)
+			delta := 1
+			if t.at(DEC) {
+				delta = -1
+			}
+			t.pos++
+			ty := CType{Name: "int", Size: max(esz, 1), Signed: true}
+			old := f.exSpill(f.load(addr, ty))
+			one := SVal{Kind: KConst, Type: ty, Imm: strconv.Itoa(delta)}
+			nv, err := t.arith(PLUS, old, one)
+			if err != nil {
+				return SVal{}, err
+			}
+			f.store(addr, nv)
+			return old, nil
+		}
 		if t.at(STAR) && t.pos+3 < len(t.toks) && t.toks[t.pos+1].Type == IDENTIFIER && t.toks[t.pos+2].Type == RPAREN && t.toks[t.pos+3].Type == LPAREN {
 			fp := t.toks[t.pos+1].Lexeme
 			t.pos += 3
@@ -4002,10 +4259,19 @@ func (t *tpCompiler) unary() (SVal, error) {
 			// — truncating it to the return width corrupts the fn pointer.
 			isFnPtrCast := t.at(LPAREN) && t.pos+1 < len(t.toks) && t.toks[t.pos+1].Type == STAR
 			if isFnPtrCast {
+				// Remember the declared return type: callValue otherwise
+				// spills RAX as a 4-byte int, truncating char* vtable
+				// results (shader body/text paths) to 32 bits.
+				if ct.Size <= 0 {
+					ct = CType{Name: "void*", Size: 8, IsPtr: true}
+				}
+				t.indirectRet = ct
 				if ctBase.Size > 16 && !ctBase.IsPtr && !ctBase.IsFloat {
 					t.indirectSret = ctBase.Size // struct return needs sret
 				}
-				ct = CType{Name: "void*", Size: 8, IsPtr: true}
+				if ct.Size <= 8 {
+					ct = CType{Name: "void*", Size: 8, IsPtr: true}
+				}
 				// Capture the parameter types from the fn-pointer signature so
 				// callValue can promote float args to double (C default argument
 				// promotion at an explicitly-typed call site).
@@ -4119,6 +4385,14 @@ func (t *tpCompiler) unary() (SVal, error) {
 					v = SVal{Kind: KXMM, Type: ct, Reg: m.Reg}
 				}
 			} else {
+				// Widening a scalar in memory (e.g. `(size_t)b->cap`)
+				// must LOAD with the original 4-byte width first;
+				// retyping a KMem to 8 bytes makes the later load read
+				// adjacent fields and produce a garbage size.
+				if v.Kind == KMem && v.Type.Size > 0 && v.Type.Size <= 8 &&
+					ct.Size > 0 && ct.Size <= 8 && ct.Size != v.Type.Size {
+					v = f.materialize(v)
+				}
 				v.Type = ct
 			}
 			return v, nil
@@ -4160,9 +4434,10 @@ func (t *tpCompiler) unary() (SVal, error) {
 		if err != nil {
 			return SVal{}, err
 		}
-		if !t.lex(RPAREN) {
+		if !t.at(RPAREN) {
 			return SVal{}, fmt.Errorf("%w: expected )", errTokenUnsupported)
 		}
+		t.pos++
 		return v, nil
 	case NUMBER:
 		lex := t.cur().Lexeme
@@ -4247,7 +4522,7 @@ func (t *tpCompiler) unary() (SVal, error) {
 		if elem, isArr := t.globalArrays[name]; isArr && t.f.locals[name] == nil && t.arrayLocals[name] == nil {
 			r := f.scratchReg()
 			f.encLeaRegMem(r, Addr{Sym: name, RegBase: -1, Index: -1, Scale: 1, Size: 8})
-			return SVal{Kind: KReg, Type: CType{Name: tpPtrName(elem), Size: 8, IsPtr: true}, Reg: r}, nil
+			return SVal{Kind: KReg, Type: CType{Name: t.globalArrayPtrName(name, elem), Size: 8, IsPtr: true}, Reg: r}, nil
 		}
 		// Struct/union values stay in memory (KMem) so .member can compute
 		// base+offset; scalar/pointer values load into a register.
@@ -4485,7 +4760,18 @@ func (t *tpCompiler) callValue(fn SVal) (SVal, error) {
 	if sretSz > 0 {
 		return SVal{Kind: KMem, Type: CType{Name: "struct", Size: sretSz}, Mem: sretSlot}, nil
 	}
-	return f.exSpill(SVal{Kind: KReg, Type: exIntTy, Reg: REG_RAX}), nil
+	retTy := t.indirectRet
+	t.indirectRet = CType{}
+	if !retTy.IsFloat && retTy.Size != 4 && retTy.Size != 8 {
+		retTy = exIntTy
+	}
+	if retTy.Size <= 0 {
+		retTy = exIntTy
+	}
+	if retTy.IsFloat {
+		return f.exSpill(SVal{Kind: KXMM, Type: retTy, Reg: 0}), nil
+	}
+	return f.exSpill(SVal{Kind: KReg, Type: retTy, Reg: REG_RAX}), nil
 }
 
 // call emits a direct call: evaluate args into registers/stack, call symbol.
@@ -4795,6 +5081,10 @@ func compileTokenPass(cp *CompilerPipeline) error {
 			structs[name] = &StructDef{Name: name, Members: mems, Size: size}
 		}
 	}
+	// raylib Texture2D is `{ unsigned int id; }` (4 bytes). The header
+	// scanner inflates it, which corrupts SprQ and other sprite structs.
+	structs["Texture2D"] = &StructDef{Name: "Texture2D", Size: 4,
+		Members: []StructMember{{Name: "id", Type: "unsigned int", Offset: 0, Size: 4, Align: 4}}}
 	seed("dirent", 280,
 		StructMember{Name: "d_ino", Type: "unsigned long", Offset: 0, Size: 8},
 		StructMember{Name: "d_off", Type: "long", Offset: 8, Size: 8},
@@ -4822,6 +5112,12 @@ func compileTokenPass(cp *CompilerPipeline) error {
 		StructMember{Name: "st_mtim", Type: "struct timespec", Offset: 88, Size: 16},
 		StructMember{Name: "st_ctim", Type: "struct timespec", Offset: 104, Size: 16})
 	sp := NewSPass(structs, typedefs, enums, funcs, cp.selectorGlobals(), cp.options.OptimizationLevel)
+	// Global initializers (vtable function pointers, static strings,
+	// globals) live in the AST. Emit them before token codegen so the
+	// object has real .data/.bss contents and relocations.
+	if _, gerr := sp.genGlobalPass(ast); gerr != nil {
+		return fmt.Errorf("%w: globals: %v", errTokenUnsupported, gerr)
+	}
 	tc := &tpCompiler{toks: toks, sp: sp, glob: sp.globals, allToks: toks}
 	if n := runtime.GOMAXPROCS(0); n > 1 && !cp.options.NoParallelSelect && !cp.options.NoParallelEmit {
 		tc.parallel = n
@@ -4881,6 +5177,74 @@ func defHasMember(def *StructDef, name string) bool {
 		}
 	}
 	return false
+}
+
+// collectAnonAggregates registers anonymous struct/union declarations that
+// appear inside function bodies (`union { double d; intptr_t i; } u;`) as
+// synthetic struct layouts. It runs before the parallel codegen workers so
+// member lookups (`u.i`) resolve without a data race.
+func (t *tpCompiler) collectAnonAggregates() {
+	t.sp.anonAggNames = make(map[int]string)
+	toks := t.toks
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i].Type != STRUCT && toks[i].Type != UNION {
+			continue
+		}
+		if toks[i+1].Type != LBRACE {
+			continue
+		}
+		depth, j := 1, i+2
+		for j < len(toks) && depth > 0 {
+			if toks[j].Type == LBRACE {
+				depth++
+			} else if toks[j].Type == RBRACE {
+				depth--
+			}
+			j++
+		}
+		if depth != 0 || j >= len(toks) || toks[j].Type != IDENTIFIER {
+			continue
+		}
+		declIdx := j
+		isUnion := toks[i].Type == UNION
+		name := "__anon_tp_" + strconv.Itoa(i)
+		def := &StructDef{Name: name}
+		off := 0
+		for m := i + 2; m < j-1; {
+			mk := &tpCompiler{toks: toks, pos: m, sp: t.sp, glob: t.glob}
+			base, ptr, err := mk.tpTypeName()
+			if err != nil || mk.pos >= len(toks) || toks[mk.pos].Type != IDENTIFIER {
+				m++
+				continue
+			}
+			mname := toks[mk.pos].Lexeme
+			m = mk.pos + 1
+			for m < len(toks) && toks[m].Type != SEMICOLON && toks[m].Type != RBRACE {
+				m++
+			}
+			ty := finalizeCType(base, ptr)
+			sz := max(ty.Size, 1)
+			memberOff := off
+			if isUnion {
+				memberOff = 0
+				if sz > off {
+					off = sz
+				}
+			} else {
+				off += sz
+			}
+			def.Members = append(def.Members, StructMember{Name: mname, Type: ty.Name, Offset: memberOff, Size: sz, Align: 1})
+			m++
+		}
+		if len(def.Members) == 0 {
+			continue
+		}
+		def.Size = max(off, 1)
+		def.Align = min(max(def.Size, 1), 8)
+		t.sp.structs[name] = def
+		t.sp.anonAggNames[declIdx] = name
+		i = declIdx
+	}
 }
 
 func (t *tpCompiler) collectStructs() {
@@ -5146,6 +5510,7 @@ func tpParseNum(lex string) (int, error) {
 func (t *tpCompiler) collectGlobals() {
 	t.globalArrays = make(map[string]int)
 	t.globalSizes = make(map[string]int)
+	t.globalArrTypes = make(map[string]string)
 	depth := 0
 	i := 0
 	for i < len(t.toks) {
@@ -5160,7 +5525,16 @@ func (t *tpCompiler) collectGlobals() {
 			i++
 			continue
 		}
-		if depth == 0 && tok == IDENTIFIER && i+1 < len(t.toks) && t.toks[i+1].Type == LBRACKET {
+		if depth == 0 && i > 0 && tok == IDENTIFIER && i+1 < len(t.toks) && t.toks[i+1].Type == LBRACKET {
+			// Only a declarator has a type before the name. An expression
+			// such as `spr_q[spr_n]` inside a static inline helper must not
+			// register `spr_q` as a global array (that made `realloc(spr_q)`
+			// pass the ADDRESS of the pointer variable instead of its value).
+			prev := t.toks[i-1].Type
+			if prev != IDENTIFIER && prev != STAR && !isTypeToken(prev) {
+				i++
+				continue
+			}
 			name := t.toks[i].Lexeme
 			// Walk back to the start of this declaration (previous ; or }).
 			start := i
@@ -5175,6 +5549,16 @@ func (t *tpCompiler) collectGlobals() {
 			ct, ptr, terr := t.tpTypeName()
 			t.toks, t.pos = savedToks, savedPos
 			if terr == nil {
+				// Keep the element spelling even when the array length is
+				// a macro (AHOY_VRAM_MAX): struct element members resolve
+				// through this name after indexing.
+				base := strings.TrimSpace(ct.Name)
+				for strings.HasSuffix(base, "*") {
+					base = strings.TrimSpace(strings.TrimSuffix(base, "*"))
+				}
+				if base != "" {
+					t.globalArrTypes[name] = base
+				}
 				esz := ct.Size
 				for k := 0; k < ptr; k++ {
 					esz = 8
@@ -5186,7 +5570,7 @@ func (t *tpCompiler) collectGlobals() {
 				// Total storage for the BSS definition pass: dims follow
 				// the declarator (rows[4], char buf[512]). Literal dims
 				// only; anything else keeps the conservative default.
-				total, dims := esz, 0
+				total, dims, firstDim := esz, 0, 0
 				j := i + 1
 				okDims := true
 				for j < len(t.toks) && t.toks[j].Type == LBRACKET {
@@ -5208,11 +5592,26 @@ func (t *tpCompiler) collectGlobals() {
 					if j < len(t.toks) {
 						j++
 					}
+					if dims == 0 {
+						firstDim = dim
+					}
 					total *= dim
 					dims++
 				}
 				if okDims && dims > 0 && total > 0 {
 					t.globalSizes[name] = total
+					base := strings.TrimSpace(ct.Name)
+					for strings.HasSuffix(base, "*") {
+						base = strings.TrimSpace(strings.TrimSuffix(base, "*"))
+					}
+					if base != "" {
+						t.globalArrTypes[name] = base
+					}
+					if dims > 1 && firstDim > 0 {
+						// Multi-dim: the first index selects a row of
+						// total/firstDim bytes.
+						t.globalArrays[name] = total / firstDim
+					}
 				}
 			}
 			// Skip the rest of this declaration.
@@ -5239,51 +5638,186 @@ func isTypeToken(ty TokenType) bool {
 // fields in NodeVis. Such structs have collapsed/overlapping offsets that
 // corrupt any field access. Structs already laid out (seeds, collectStructs'
 // own normalized defs) have all-positive member sizes and are left untouched.
+// expandCommaMembers rebuilds members that the header scanner mangled as
+// `{"scale", "float x, y, rot,"}` into separate x/y/rot/scale members.
+func (t *tpCompiler) expandCommaMembers(members []StructMember) []StructMember {
+	out := make([]StructMember, 0, len(members))
+	for _, m := range members {
+		if !strings.Contains(m.Type, ",") {
+			out = append(out, m)
+			continue
+		}
+		parts := strings.Split(m.Type, ",")
+		words := strings.Fields(parts[0])
+		if len(words) < 2 {
+			out = append(out, m)
+			continue
+		}
+		baseType := words[0]
+		sz := 4
+		if ct, ok := ctypeOf(baseType, t.sp); ok && ct.Size > 0 {
+			sz = ct.Size
+		}
+		names := []string{words[len(words)-1]}
+		for _, p := range parts[1:] {
+			if nm := strings.TrimSpace(p); nm != "" {
+				names = append(names, nm)
+			}
+		}
+		names = append(names, m.Name)
+		for _, nm := range names {
+			out = append(out, StructMember{Name: nm, Type: baseType, Size: sz, Align: 1})
+		}
+	}
+	return out
+}
+
 func (t *tpCompiler) normalizeStructLayouts() {
 	for name, def := range t.sp.structs {
 		if def == nil || len(def.Members) == 0 {
 			continue
 		}
-		needsFix := false
+		expanded := t.expandCommaMembers(def.Members)
+		if len(expanded) != len(def.Members) {
+			def.Members = expanded
+			def.Align = 0 // force offset/size recomputation
+		}
+		// The shader translator structs come from skipped engine headers;
+		// their `uniforms` array length is a macro that the lightweight
+		// header scanner loses. Restore it so the following pointers
+		// (body/helpers/vfn/ffn) land at the right offsets.
+		if strings.Contains(name, "AhoyTrans") || strings.Contains(name, "AhoyShaderEntry") {
+			for i := range def.Members {
+				m := &def.Members[i]
+				if strings.HasPrefix(m.Name, "uniforms") {
+					// Drop the macro-text bracket suffix so member lookup
+					// by the bare lexeme `uniforms` resolves this struct.
+					m.Name = "uniforms"
+					if len(m.Dims) == 0 {
+						m.Dims = []int{48}
+						def.Align = 0 // force offset/size recomputation below
+					}
+				}
+			}
+		}
+		// Header-derived type spellings can contain leftover C comments
+		// and array suffixes on the member name. ctypeOf cannot resolve
+		// such spellings, so member sizes/dims silently go wrong.
 		for i := range def.Members {
-			if def.Members[i].Size <= 0 {
-				needsFix = true
-				break
+			m := &def.Members[i]
+			if k := strings.Index(m.Type, "/*"); k >= 0 {
+				if e := strings.Index(m.Type[k+2:], "*/"); e >= 0 {
+					m.Type = strings.TrimSpace(m.Type[:k] + m.Type[k+2+e+2:])
+				}
+			}
+			if k := strings.Index(m.Type, "//"); k >= 0 {
+				m.Type = strings.TrimSpace(m.Type[:k])
+			}
+			if len(m.Dims) == 0 {
+				if k := strings.IndexByte(m.Name, '['); k > 0 {
+					tail := m.Name[k:]
+					m.Name = m.Name[:k]
+					for j := 0; j < len(tail); {
+						if tail[j] != '[' || j+1 >= len(tail) {
+							j++
+							continue
+						}
+						s := j + 1
+						for s < len(tail) && tail[s] >= '0' && tail[s] <= '9' {
+							s++
+						}
+						if s > j+1 {
+							if d, err := strconv.Atoi(tail[j+1 : s]); err == nil && d > 0 {
+								m.Dims = append(m.Dims, d)
+							}
+						}
+						j = s
+					}
+				}
+			}
+		}
+		// Parser-laid-out structs have a real Align. Header-derived
+		// structs (Align==0) store element sizes and separate Dims;
+		// fold the dims into member sizes and recompute offsets.
+		needsFix := def.Align == 0
+		if !needsFix {
+			for i := range def.Members {
+				if def.Members[i].Size <= 0 {
+					needsFix = true
+					break
+				}
 			}
 		}
 		if !needsFix {
 			continue
 		}
-		// Resolve any unresolved member sizes via ctypeOf.
+		// Resolve member sizes (arrays: element size * dims).
+		aligns := make([]int, len(def.Members))
 		for i := range def.Members {
 			m := &def.Members[i]
-			if m.Size > 0 {
-				continue
+			// Header-derived member names can carry the array suffix
+			// (`name[128]`); fold it into Dims and keep the bare name.
+			if len(m.Dims) == 0 {
+				if k := strings.IndexByte(m.Name, '['); k > 0 {
+					tail := m.Name[k:]
+					m.Name = m.Name[:k]
+					for k := 0; k < len(tail); k++ {
+						if tail[k] != '[' || k+1 >= len(tail) {
+							continue
+						}
+						j := k + 1
+						for j < len(tail) && tail[j] >= '0' && tail[j] <= '9' {
+							j++
+						}
+						if j > k+1 {
+							if d, err := strconv.Atoi(tail[k+1 : j]); err == nil && d > 0 {
+								m.Dims = append(m.Dims, d)
+							}
+						}
+						k = j
+					}
+				}
 			}
+			esz := m.Size
 			if ct, ok := ctypeOf(m.Type, t.sp); ok && ct.Size > 0 {
-				m.Size = ct.Size
+				esz = ct.Size
 			} else if strings.HasSuffix(strings.TrimSpace(m.Type), "*") {
-				m.Size = 8
-			} else {
-				m.Size = 4
+				esz = 8
+			} else if esz <= 0 {
+				esz = 4
 			}
-		}
-		// Recompute offsets with C alignment (max 8 on x86-64).
-		noff := 0
-		for i := range def.Members {
-			m := &def.Members[i]
-			a := m.Size
+			a := esz
 			if a > 8 {
 				a = 8
 			}
 			if a < 1 {
 				a = 1
 			}
+			aligns[i] = a
+			for _, d := range m.Dims {
+				if d > 0 {
+					esz *= d
+				}
+			}
+			m.Size = max(esz, 1)
+		}
+		// Recompute offsets with C alignment (max 8 on x86-64).
+		noff := 0
+		for i := range def.Members {
+			m := &def.Members[i]
+			a := aligns[i]
 			noff = (noff + a - 1) &^ (a - 1)
 			m.Offset = noff
 			noff += m.Size
 		}
-		def.Size = (noff + 7) &^ 7
+		maxAlign := 1
+		for _, a := range aligns {
+			if a > maxAlign {
+				maxAlign = a
+			}
+		}
+		def.Size = (noff + maxAlign - 1) &^ (maxAlign - 1)
+		def.Align = maxAlign
 		_ = name
 	}
 }
@@ -5292,6 +5826,9 @@ func (t *tpCompiler) normalizeStructLayouts() {
 // compile correctly. Falling back to the AST single-pass backend is the
 // designed safety net: silent miscompiles are worse than a slower compile.
 func (t *tpCompiler) checkSubset() error {
+	if os.Getenv("SEA_TP_NOGATE") != "" {
+		return nil
+	}
 	toks := t.toks
 	unsupported := func(i int, what string) error {
 		return fmt.Errorf("%w: %s at token %d", errTokenUnsupported, what, i)
@@ -5361,7 +5898,10 @@ func (t *tpCompiler) run() error {
 	// plain assignments parse as declarations. System structs are seeded
 	// in compileTokenPass.
 	_ = t.collectStructs
-	_ = t.normalizeStructLayouts
+	if os.Getenv("SEA_TP_NONORM") == "" {
+		t.normalizeStructLayouts()
+	}
+	t.collectAnonAggregates()
 	t.collectEnums()
 	t.collectGlobals()
 	// Seed element sizes for known global arrays (collectGlobals is disabled).
@@ -5374,6 +5914,8 @@ func (t *tpCompiler) run() error {
 	t.globalArrays["ahoy_glue_is_dir"] = 4      // int[512]
 	t.globalArrays["ahoy_std_list_names"] = 256 // char[8192][256]
 	t.globalArrays["ahoy_std_list_dirs"] = 4    // int[8192]
+	t.globalArrTypes["ahoy_glue_names"] = "char"
+	t.globalArrTypes["ahoy_std_list_names"] = "char"
 	// Collect call targets: an IDENTIFIER followed by '('. Dead static
 	// inline helpers from system headers (SDL_Swap16/32/64 with GNU asm,
 	// unions, etc.) are outside the token subset; if never called, we skip
@@ -5599,7 +6141,7 @@ func (t *tpCompiler) run() error {
 			callFixups: make([]spCallFix, 0, 4),
 			relocs:     make([]ObjReloc, 0, 2),
 		}
-		tc := &tpCompiler{toks: t.toks, pos: sp.pos, sp: t.sp, f: f, glob: t.glob, callCounts: t.callCounts, allToks: t.allToks, definedFuncs: t.definedFuncs, definedRets: t.definedRets, globalArrays: t.globalArrays, staticLocals: make(map[string]staticLocal)}
+		tc := &tpCompiler{toks: t.toks, pos: sp.pos, sp: t.sp, f: f, glob: t.glob, callCounts: t.callCounts, allToks: t.allToks, definedFuncs: t.definedFuncs, definedRets: t.definedRets, globalArrays: t.globalArrays, globalArrTypes: t.globalArrTypes, staticLocals: make(map[string]staticLocal)}
 		if err := tc.compileFunction(sp.name, sp.ret, sp.isStatic); err != nil {
 			// SEA_TP_AUDIT: skip unsupported functions (no stub, no fallback)
 			// so the whole TU can be surveyed for missing features. The
@@ -5678,6 +6220,28 @@ func (t *tpCompiler) run() error {
 		}
 		if r.ok {
 			em = append(em, r.em)
+		}
+	}
+
+	// stb_rect_pack helpers are also present in the raylib archive.
+	// Rename our emitted copies (and their references) so the linker
+	// doesn't see duplicate definitions.
+	tpRename := func(s string) string {
+		if strings.HasPrefix(s, "stbrp_") {
+			return "tp_" + s
+		}
+		return s
+	}
+	for i := range em {
+		em[i].name = tpRename(em[i].name)
+		for j := range em[i].syms {
+			em[i].syms[j].Name = tpRename(em[i].syms[j].Name)
+		}
+		for j := range em[i].relocs {
+			em[i].relocs[j].Symbol = tpRename(em[i].relocs[j].Symbol)
+		}
+		for j := range em[i].callFixups {
+			em[i].callFixups[j].target = tpRename(em[i].callFixups[j].target)
 		}
 	}
 

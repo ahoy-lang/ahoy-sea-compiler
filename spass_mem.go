@@ -472,10 +472,8 @@ func (f *funcState) memAddrOfIdent(name string, n *ASTNode) Addr {
 	if a, _, ok := f.sp.globalAddr(name); ok {
 		return a
 	}
-	f.sp.mu.Lock()
 	_, defined := f.sp.definedFuncs[name]
 	_, declared := f.sp.funcSigs[name]
-	f.sp.mu.Unlock()
 	if defined || declared {
 		return Addr{Sym: name, RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: 8}
 	}
@@ -1545,9 +1543,7 @@ func (s *SPass) memEnsureSym(name string, glob bool) {
 			return
 		}
 	}
-	s.mu.Lock()
 	_, defined := s.definedFuncs[name]
-	s.mu.Unlock()
 	if defined {
 		return
 	}
@@ -1699,9 +1695,7 @@ func (s *SPass) memFoldScalar(buf []byte, base int, node *ASTNode, spelling stri
 				*refs = append(*refs, memDataRef{off: base, sym: node.VarName})
 				return true
 			}
-			s.mu.Lock()
 			_, defined := s.definedFuncs[node.VarName]
-			s.mu.Unlock()
 			if defined {
 				*refs = append(*refs, memDataRef{off: base, sym: node.VarName})
 				return true
@@ -1762,9 +1756,7 @@ func (s *SPass) memStaticAddr(n *ASTNode) (string, int64, bool) {
 		if _, ok := s.funcSigs[n.VarName]; ok {
 			return n.VarName, 0, true
 		}
-		s.mu.Lock()
 		_, defined := s.definedFuncs[n.VarName]
-		s.mu.Unlock()
 		if defined {
 			return n.VarName, 0, true
 		}
@@ -2096,6 +2088,11 @@ func (f *funcState) genCompoundInit(n *ASTNode, dest Addr) {
 		return
 	}
 	spelling := strings.TrimSpace(n.DataType)
+	// Array compound literals spell their element type as `T[]` or
+	// `T[N]`; layout/initialization only needs the element spelling.
+	if idx := strings.IndexByte(spelling, '['); idx >= 0 {
+		spelling = strings.TrimSpace(spelling[:idx])
+	}
 	if st, isStruct := memStructBase(f.sp, spelling); isStruct {
 		def, found := f.sp.structs[st]
 		if !found {

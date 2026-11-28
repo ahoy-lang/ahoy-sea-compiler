@@ -130,9 +130,6 @@ func (f *funcState) exNumber(n *ASTNode) SVal {
 		ty = exIntTy
 	}
 	imm := n.Value
-	if imm == "" {
-		imm = itoaSp(n.IntValue)
-	}
 	return SVal{Kind: KConst, Type: ty, Imm: imm}
 }
 
@@ -1059,10 +1056,13 @@ func exSetccOp(op string, unsigned bool) byte {
 // exNarrow re-establishes the 64-bit invariant after a 32-bit op: truncate
 // to 32 bits, then sign-extend back for signed types.
 func (f *funcState) exNarrow(r int, signed bool) {
-	f.encMovRegReg(r, r, 4) // movl: truncate + zero high
 	if signed {
+		// movslq reads only the low 32 bits and writes a clean 64-bit
+		// result, so a preceding movl-to-self is redundant.
 		f.exEncMovslq(r, r)
+		return
 	}
+	f.encMovRegReg(r, r, 4) // unsigned: truncate + zero high
 }
 
 // exEncMovslq emits movslq dst, src (missing from the frozen encoder).
@@ -1740,30 +1740,54 @@ func (f *funcState) exIncr(op string, x *ASTNode, n *ASTNode) SVal {
 // ---------------------------------------------------------------------------
 
 func (f *funcState) exAssign(n *ASTNode) SVal {
+	if n.Operator != "=" {
+		return f.exAssignOpMode(n.Operator[:len(n.Operator)-1], n.Children[0], n.Children[1], n, true)
+	}
+	return f.exAssignPlain(n, true)
+}
+
+// exAssignDiscard compiles a plain assignment used as a statement. Its value
+// is unused, so the destination does not need to be reloaded afterward.
+func (f *funcState) exAssignDiscard(n *ASTNode) SVal {
+	if n.Operator == "=" {
+		return f.exAssignPlain(n, false)
+	}
+	return f.exAssignOpMode(n.Operator[:len(n.Operator)-1], n.Children[0], n.Children[1], n, false)
+}
+
+func (f *funcState) exAssignPlain(n *ASTNode, keepValue bool) SVal {
 	if len(n.Children) != 2 {
 		panic(unsupported("malformed assignment", n))
 	}
 	lhs, rhs := n.Children[0], n.Children[1]
-	op := n.Operator
-	if op != "=" {
-		return f.exAssignOp(op[:len(op)-1], lhs, rhs, n)
+	// Plain store: evaluate RHS first. For a direct identifier destination
+	// the address is a frame/RIP home and cannot clobber the RHS register, so
+	// the common `local = expr` path needs no temporary spill.
+	v := f.genRVal(rhs)
+	if lhs.Type == NodeIdentifier {
+		a := f.addrOf(lhs)
+		ty, ok := f.exLValType(lhs)
+		if !ok {
+			panic(unsupported("assignment to untyped lvalue", n))
+		}
+		return f.exAssignStoreMode(a, v, ty, n, keepValue)
 	}
-	// Plain store: evaluate RHS first (spilled), then resolve the address.
-	// Single evaluation of each side, no register held across recursion.
-	v := f.exSpill(f.genRVal(rhs))
+	// Complex lvalues may materialize address registers, so preserve the
+	// conservative spill before resolving their address.
+	v = f.exSpill(v)
 	a := f.exNormAddr(f.addrOf(lhs))
 	ty, ok := f.exLValType(lhs)
 	if !ok {
 		panic(unsupported("assignment to untyped lvalue", n))
 	}
-	return f.exAssignStore(a, v, ty, n)
+	return f.exAssignStoreMode(a, v, ty, n, keepValue)
 }
 
 // exAssignOp implements op= via load/compute/store. The RHS evaluates first
 // (spilled); the address resolves after, is pinned to memory, and is then
 // used immediately for load and (post-compute) store — never held in a
 // register across recursion. Single evaluation of the LHS address.
-func (f *funcState) exAssignOp(baseop string, lhs, rhs *ASTNode, n *ASTNode) SVal {
+func (f *funcState) exAssignOpMode(baseop string, lhs, rhs *ASTNode, n *ASTNode, keepValue bool) SVal {
 	r := f.exSpill(f.genRVal(rhs))
 	ty, ok := f.exLValType(lhs)
 	if !ok {
@@ -1793,7 +1817,7 @@ func (f *funcState) exAssignOp(baseop string, lhs, rhs *ASTNode, n *ASTNode) SVa
 	storePtr := f.scratchReg()
 	f.encMovRegMem(storePtr, slot, exPtrTy)
 	aStore := Addr{RegBase: storePtr, Disp: 0, Index: -1, Scale: 1, Size: ty.Size}
-	return f.exStoreConverted(aStore, cv, ty)
+	return f.exStoreConvertedMode(aStore, cv, ty, keepValue)
 }
 
 // exAssignStore converts, stores, and returns the stored value (reloaded for
@@ -1806,6 +1830,10 @@ func (f *funcState) exAssignOp(baseop string, lhs, rhs *ASTNode, n *ASTNode) SVa
 // storing to address 255 (Bell's light2d texture builder). The pinned slot is
 // frame-stable, so the pointer is reloaded after conversion and used at once.
 func (f *funcState) exAssignStore(a Addr, v SVal, ty CType, n *ASTNode) SVal {
+	return f.exAssignStoreMode(a, v, ty, n, true)
+}
+
+func (f *funcState) exAssignStoreMode(a Addr, v SVal, ty CType, n *ASTNode, keepValue bool) SVal {
 	_ = n
 	if len(addrRegs(a)) > 0 && ty.Size <= 8 {
 		slot := f.exPinAddr(a)
@@ -1813,16 +1841,23 @@ func (f *funcState) exAssignStore(a Addr, v SVal, ty CType, n *ASTNode) SVal {
 		ptr := f.scratchReg()
 		f.encMovRegMem(ptr, slot, exPtrTy)
 		dst := Addr{RegBase: ptr, Disp: 0, Index: -1, Scale: 1, Size: ty.Size}
-		return f.exStoreConverted(dst, cv, ty)
+		return f.exStoreConvertedMode(dst, cv, ty, keepValue)
 	}
-	return f.exStoreConverted(a, f.spStmtMaybeConvert(v, ty), ty)
+	return f.exStoreConvertedMode(a, f.spStmtMaybeConvert(v, ty), ty, keepValue)
 }
 
 // exStoreConverted stores an already-converted value. It must not call the
 // converter again: the destination may be a freshly reloaded pointer.
 func (f *funcState) exStoreConverted(a Addr, cv SVal, ty CType) SVal {
+	return f.exStoreConvertedMode(a, cv, ty, true)
+}
+
+func (f *funcState) exStoreConvertedMode(a Addr, cv SVal, ty CType, keepValue bool) SVal {
 	dst := a
 	f.spStmtStore(dst, cv, ty)
+	if !keepValue {
+		return SVal{Kind: KVoid}
+	}
 	if exIsStructTy(ty, f.sp) || ty.Size > 8 {
 		dst.Size = ty.Size
 		return SVal{Kind: KMem, Type: ty, Mem: dst}
@@ -2225,15 +2260,16 @@ func exIndirectRetType(sp *SPass, spelling string) (CType, bool) {
 }
 
 func exNormParams(sig *FunctionSignature) (fixed []string, ellipsis bool) {
-	if sig == nil {
+	if sig == nil || len(sig.ParamTypes) == 0 {
 		return nil, false
 	}
-	for _, p := range sig.ParamTypes {
+	fixed = sig.ParamTypes
+	for i, p := range sig.ParamTypes {
 		if p == "..." {
+			fixed = sig.ParamTypes[:i]
 			ellipsis = true
-			continue
+			break
 		}
-		fixed = append(fixed, p)
 	}
 	if len(fixed) == 1 && strings.TrimSpace(fixed[0]) == "void" {
 		fixed = nil
@@ -2427,7 +2463,16 @@ func (f *funcState) exIsInternalCall(name string, indirect bool) bool {
 }
 
 func (f *funcState) exCallArgs(argNodes []*ASTNode, name string, fixed []string, sigKnown bool, indirect bool) []SVal {
-	args := make([]SVal, 0, len(argNodes))
+	depth := f.callDepth
+	f.callDepth++
+	var args []SVal
+	if depth < len(f.argScratch) {
+		args = f.argScratch[depth][:0]
+	} else {
+		// Pathologically nested calls remain correct; the fixed fast-path
+		// depth covers ordinary generated C.
+		args = make([]SVal, 0, len(argNodes))
+	}
 	for i, an := range argNodes {
 		v := f.genRVal(an)
 		if sigKnown && i < len(fixed) {
@@ -2482,6 +2527,10 @@ func (f *funcState) exCallArgs(argNodes []*ASTNode, name string, fixed []string,
 			continue
 		}
 		args = append(args, f.exSpill(v))
+	}
+	f.callDepth--
+	if depth < len(f.argScratch) {
+		f.argScratch[depth] = args
 	}
 	return args
 }
@@ -2664,13 +2713,33 @@ func (f *funcState) exCompound(n *ASTNode) SVal {
 			panic(unsupported("array compound element "+elemSpelling, n))
 		}
 		size := len(n.Children) * ety.Size
+		// Explicit bounds reserve the full array even when the initializer
+		// list is short or empty. Unsized bounds infer from the list.
+		if open := strings.IndexByte(n.DataType, '['); open >= 0 {
+			if close := strings.IndexByte(n.DataType[open+1:], ']'); close >= 0 {
+				dim := strings.TrimSpace(n.DataType[open+1 : open+1+close])
+				if dim != "" {
+					if count, ok := parseIntLit(dim); ok && count > 0 && count <= uint64(^uint(0)>>1)/uint64(ety.Size) {
+						if declared := int(count) * ety.Size; declared > size {
+							size = declared
+						}
+					}
+				}
+			}
+		}
 		if size <= 0 {
 			size = ety.Size
 		}
 		slot := f.tempSlot(size)
 		slot.Size = size
 		f.genCompoundInit(n, slot)
-		return SVal{Kind: KMem, Type: CType{Name: n.DataType, Size: size}, Mem: slot}
+		// An array literal is an array object; in expression context it
+		// decays to the address of its first element. Returning KMem here
+		// made call arguments load element zero instead of passing the
+		// pointer (e.g. `(AhoyValueType[]){AHOY_TYPE_STRING}`).
+		r := f.scratchReg()
+		f.encLeaRegMem(r, slot)
+		return SVal{Kind: KReg, Type: CType{Name: ety.Name + "*", Size: 8, IsPtr: true}, Reg: r}
 	}
 	ty, ok := ctypeOf(n.DataType, f.sp)
 	if !ok {
@@ -2695,16 +2764,11 @@ func (f *funcState) exBlock(n *ASTNode) SVal {
 	if len(n.Children) == 0 {
 		return SVal{Kind: KVoid}
 	}
-	saved := make(map[string]*LocalVar, len(f.locals))
-	for k, v := range f.locals {
-		saved[k] = v
-	}
-	// Array dims table (MEM-owned) is function-scoped, not block-scoped;
-	// block-local arrays leak names there, matching STMT's shadowing
-	// limitation. Documented in the report.
-	defer func() {
-		f.locals = saved
-	}()
+	// Save only the block's own declarations. Copying the entire locals map
+	// per GNU statement expression was a major hotspot in large generated
+	// functions (ahoy_main spent ~30ms rebuilding maps alone).
+	restore := f.pushBlockLocals(n)
+	defer restore()
 	for _, st := range n.Children[:len(n.Children)-1] {
 		if err := f.genStmt(st); err != nil {
 			panic(exStmtErr(err, st))

@@ -48,6 +48,9 @@ type CompilerPipeline struct {
 	// Incremental .c cache state.
 	cacheHit bool
 	cExeKey  string
+	// headerCachePrefilled is set by the build-time PCH prefill mode, which
+	// exits after writing shared header state without compiling a program.
+	headerCachePrefilled bool
 }
 
 type CompilerOptions struct {
@@ -107,10 +110,33 @@ func NewCompilerPipeline(source string, options CompilerOptions) *CompilerPipeli
 	}
 }
 
+// initPreprocessor configures the shared preprocessor state for both the
+// string and token pipelines.
+func (cp *CompilerPipeline) initPreprocessor() {
+	// Always construct the preprocessor: even with preprocessed input it
+	// seeds builtin typedefs and function signatures (e.g.
+	// __errno_location) that the parser/codegen rely on.
+	cp.preprocessor = NewPreprocessor()
+	for _, inc := range cp.options.IncludePaths {
+		cp.preprocessor.AddIncludePath(inc)
+	}
+	for _, def := range cp.options.Defines {
+		name, value := def, "1"
+		if eq := strings.IndexByte(def, '='); eq >= 0 {
+			name, value = def[:eq], def[eq+1:]
+		}
+		cp.preprocessor.Define(name, value)
+	}
+	if cp.sourceFile != "" {
+		cp.preprocessor.AddIncludePath(filepath.Dir(cp.sourceFile))
+	}
+}
+
 // runPreprocessor runs phase 0 and returns the preprocessed source.
 // Shared by the default pipeline and the single-pass backend.
 func (cp *CompilerPipeline) runPreprocessor() (string, error) {
 	preprocessedSource := cp.source
+	cp.initPreprocessor()
 
 	if !cp.options.NoPreprocess {
 		if cp.options.Verbose {
@@ -118,43 +144,27 @@ func (cp *CompilerPipeline) runPreprocessor() (string, error) {
 		}
 		start := time.Now()
 
-		// Use our simple preprocessor to handle #include and #define
-		cp.preprocessor = NewPreprocessor()
-		for _, inc := range cp.options.IncludePaths {
-			cp.preprocessor.AddIncludePath(inc)
-		}
-		// Command-line -D defines (e.g. -D BACKEND_RAYLIB like ahoy-bin
-		// passes through to the C compiler for the generated #ifdefs).
-		for _, def := range cp.options.Defines {
-			name, value := def, "1"
-			if eq := strings.IndexByte(def, '='); eq >= 0 {
-				name, value = def[:eq], def[eq+1:]
-			}
-			cp.preprocessor.Define(name, value)
-		}
-		if cp.sourceFile != "" {
-			cp.preprocessor.AddIncludePath(filepath.Dir(cp.sourceFile))
-		}
 		var err error
 		ppFile := cp.sourceFile
 		if ppFile == "" {
 			ppFile = "main.c"
 		}
 		progressSet(ppFile, 1, "preprocess")
-		preprocessedSource, err = cp.preprocessor.Process(cp.source)
+		preprocessedSource, err = cp.preprocessor.processFast(cp.source)
 		if os.Getenv("SEA_PHASE_TIMING") != "" {
 			fmt.Fprintf(os.Stderr, "SEA_PHASE preprocess=%v\n", time.Since(start))
 		}
 		if err != nil {
 			return "", fmt.Errorf("preprocessing error: %w", err)
 		}
-		// The stdio stream globals live in the skipped <stdio.h>; declare
-		// them so the linker resolves the real libc objects (bell prints
-		// diagnostics via fprintf(stderr, ...)).
-		preprocessedSource = "extern FILE* stderr;\nextern FILE* stdout;\nextern FILE* stdin;\n" + preprocessedSource
-		// Save preprocessed output for debugging (verbose only: this is a
-		// ~15MB disk write that cost real wall time on every compile).
-		if cp.options.Verbose {
+		// The stdio stream globals live in the skipped <stdio.h>. Synthetic
+		// AST declarations are added after parsing so we do not copy the
+		// entire multi-MB preprocessed buffer just to prepend three lines.
+		// Save preprocessed output for debugging (verbose only) or when the
+		// caller asks for a persistent preprocessed-input cache via SEA_PP_OUT.
+		if ppOut := os.Getenv("SEA_PP_OUT"); ppOut != "" {
+			os.WriteFile(ppOut, []byte(preprocessedSource), 0644)
+		} else if cp.options.Verbose {
 			os.WriteFile("/tmp/preprocessed.c", []byte(preprocessedSource), 0644)
 		}
 		if os.Getenv("SEA_PPONLY") != "" {
@@ -177,8 +187,6 @@ func (cp *CompilerPipeline) runParser(preprocessedSource string) error {
 		fmt.Println("\n[1/5] Parsing...")
 	}
 	start := time.Now()
-
-	// Parser will extract structs, typedefs, and functions from the preprocessed source
 	parseFile := cp.sourceFile
 	if parseFile == "" {
 		parseFile = "main.c"
@@ -188,13 +196,16 @@ func (cp *CompilerPipeline) runParser(preprocessedSource string) error {
 	if os.Getenv("SEA_PHASE_TIMING") != "" {
 		fmt.Fprintf(os.Stderr, "SEA_PHASE parse_lex=%v\n", time.Since(start))
 	}
+	return cp.parsePreparedTokens(cp.parser.tokens, len(preprocessedSource))
+}
+
+func (cp *CompilerPipeline) parsePreparedTokens(tokens []Token, sourceSize int) error {
+	parseFile := cp.sourceFile
+	if parseFile == "" {
+		parseFile = "main.c"
+	}
 	progressSet(parseFile, 1, "parse")
 	parseStart := time.Now()
-	// Ahoy-generated multi-return structs are declared in a header that the
-	// preprocessor skips, so `(Foo_return){.ret0 = ...}` compound literals in
-	// function bodies fail to parse (the identifier isn't known as a type).
-	// tcc sees the real header; seed just these `_return` typedefs from the
-	// preprocessor's tables before body parsing.
 	var err error
 	cp.ast, err = cp.parser.Parse()
 	if os.Getenv("SEA_PHASE_TIMING") != "" {
@@ -203,6 +214,14 @@ func (cp *CompilerPipeline) runParser(preprocessedSource string) error {
 	if err != nil {
 		return fmt.Errorf("parse error: %w", err)
 	}
+	// <stdio.h> is deliberately skipped; add its stream globals as extern
+	// declarations without a full-source string concatenation.
+	for _, name := range []string{"stderr", "stdout", "stdin"} {
+		cp.ast.Children = append(cp.ast.Children, &ASTNode{
+			Type: NodeVarDecl, VarName: name, DataType: "extern FILE*",
+			ASTVarMeta: &ASTVarMeta{IsGlobal: true},
+		})
+	}
 	// The token stream is dead once the AST exists; drop it (and the
 	// source text) so the parse-phase memory can be reclaimed. Skip the
 	// forced collection on small TUs: it only exists to cap peak RSS on
@@ -210,11 +229,8 @@ func (cp *CompilerPipeline) runParser(preprocessedSource string) error {
 	cp.parser.tokens = nil
 	cp.parser.compiler = nil
 	cp.source = ""
-	if !smallTU(preprocessedSource) && os.Getenv("SEA_NO_FORCE_GC") == "" {
+	if sourceSize >= 1<<20 && os.Getenv("SEA_NO_FORCE_GC") == "" {
 		runtime.GC()
-	}
-	if cp.options.Verbose {
-		fmt.Printf("  Completed in %v\n", time.Since(start))
 	}
 	return nil
 }
@@ -275,9 +291,11 @@ func (cp *CompilerPipeline) symbolTables() (map[string]*StructDef, map[string]st
 	}
 	// Synthesize StructDefs for compound literals whose type was declared in
 	// a skipped header (e.g. ahoy multi-return `{int ret0; int ret1;}` types).
-	// Their `(Type){.ret0 = ..., .ret1 = ...}` AST nodes are otherwise fine,
-	// but instruction selection needs member offsets/sizes.
-	synthCompoundStructs(cp.ast, structs, typedefs, funcs)
+	// The parser recorded only compound-literal roots, avoiding a full-AST
+	// walk on every large unity build.
+	for _, compound := range cp.parser.multiRetCompounds {
+		synthCompoundStructs(compound, structs, typedefs, funcs)
+	}
 	return structs, typedefs, enums, funcs
 }
 
@@ -288,7 +306,7 @@ func synthCompoundStructs(ast *ASTNode, structs map[string]*StructDef, typedefs 
 	if ast == nil {
 		return
 	}
-	if ast.Type == NodeCompoundLiteral {
+	if ast.Type == NodeCompoundLiteral && ast.ASTVarMeta != nil {
 		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(ast.DataType, "struct "), "union "))
 		// Only synthesize the ahoy-generated multi-return structs: names ending
 		// in _return with designated fields all matching retN.
@@ -388,22 +406,10 @@ func definedFuncSet(ast *ASTNode) map[string]bool {
 	return m
 }
 
-// compileSinglePass runs the experimental single-pass backend: preprocess
-// -> parse -> spass direct codegen -> object -> link.
-func (cp *CompilerPipeline) compileSinglePass() error {
-	preprocessedSource, err := cp.runPreprocessor()
-	if err != nil {
-		return err
-	}
-	if os.Getenv("SEA_PPONLY") != "" {
-		return nil
-	}
-	if cp.tryCachedCExecutable(preprocessedSource, "spass") {
-		return nil
-	}
-	if err := cp.runParser(preprocessedSource); err != nil {
-		return err
-	}
+// compilePreparedObject runs symbol synthesis and direct codegen on an
+// already-preprocessed/parsed AST. Shared by the normal single-pass path and
+// the in-process multi-TU driver.
+func (cp *CompilerPipeline) compilePreparedObject() (*ObjectFile, *SPass, error) {
 	if cp.options.Verbose {
 		fmt.Println("\n[2/3] Single-pass codegen...")
 	}
@@ -411,9 +417,15 @@ func (cp *CompilerPipeline) compileSinglePass() error {
 	start := time.Now()
 	structs, typedefs, enums, funcs := cp.symbolTables()
 	sp := NewSPass(structs, typedefs, enums, funcs, nil, cp.options.OptimizationLevel)
+	if cp.parser != nil {
+		sp.digestStructs = cp.parser.sigStructs
+		sp.digestTypedefs = cp.parser.sigTypedefs
+		sp.digestEnums = cp.parser.sigEnums
+		sp.sigDigest = cp.parser.sigDigest
+	}
 	genStart := time.Now()
 	if err := sp.genTU(cp.ast); err != nil {
-		return fmt.Errorf("single-pass error: %w", err)
+		return nil, sp, fmt.Errorf("single-pass error: %w", err)
 	}
 	if os.Getenv("SEA_PHASE_TIMING") != "" {
 		fmt.Fprintf(os.Stderr, "SEA_PHASE genTU=%v\n", time.Since(genStart))
@@ -423,6 +435,67 @@ func (cp *CompilerPipeline) compileSinglePass() error {
 	if os.Getenv("SEA_PHASE_TIMING") != "" {
 		fmt.Fprintf(os.Stderr, "SEA_PHASE finish=%v\n", time.Since(finishStart))
 	}
+	if cp.options.Verbose {
+		fmt.Printf("  Generated %d text + %d rodata bytes\n", len(obj.Text), len(obj.Rodata))
+		fmt.Printf("  Completed in %v\n", time.Since(start))
+	}
+	return obj, sp, nil
+}
+
+// compileSinglePass runs the experimental single-pass backend: preprocess
+// -> parse -> spass direct codegen -> object -> link.
+func (cp *CompilerPipeline) compileSinglePass() error {
+	// Header-cache builds compile program bodies anew; function-code caching
+	// would need a different TU digest. Disable it before parsing either the
+	// cached header or the body, then restore it for the normal path/caller.
+	oldFnCache, hadFnCache := os.LookupEnv("SEA_FNCACHE")
+	_ = os.Setenv("SEA_FNCACHE", "0")
+	prepared, err := cp.tryPrecompiledHeader()
+	if err != nil {
+		if hadFnCache {
+			_ = os.Setenv("SEA_FNCACHE", oldFnCache)
+		} else {
+			_ = os.Unsetenv("SEA_FNCACHE")
+		}
+		return err
+	}
+	if prepared {
+		defer func() {
+			if hadFnCache {
+				_ = os.Setenv("SEA_FNCACHE", oldFnCache)
+			} else {
+				_ = os.Unsetenv("SEA_FNCACHE")
+			}
+		}()
+		if cp.headerCachePrefilled {
+			return nil
+		}
+	} else {
+		if hadFnCache {
+			_ = os.Setenv("SEA_FNCACHE", oldFnCache)
+		} else {
+			_ = os.Unsetenv("SEA_FNCACHE")
+		}
+		preprocessedSource, err := cp.runPreprocessor()
+		if err != nil {
+			return err
+		}
+		if os.Getenv("SEA_PPONLY") != "" {
+			return nil
+		}
+		if cp.tryCachedCExecutable(preprocessedSource, "spass") {
+			return nil
+		}
+		if err := cp.runParser(preprocessedSource); err != nil {
+			return err
+		}
+	}
+	start := time.Now()
+	obj, sp, err := cp.compilePreparedObject()
+	if err != nil {
+		return err
+	}
+	defer sp.startFnCacheWrite()()
 	if cp.options.Verbose {
 		fmt.Printf("  Generated %d text + %d rodata bytes\n", len(obj.Text), len(obj.Rodata))
 		fmt.Printf("  Completed in %v\n", time.Since(start))
@@ -498,8 +571,16 @@ func (cp *CompilerPipeline) Compile() error {
 	// CPU by ~5% of wall with the same peak RSS (the 3GB soft limit still
 	// binds). SEA_GCPERCENT overrides for experiments.
 	gcPercent := 800
+	if len(cp.source) >= 1<<20 {
+		// Large unity builds allocate a few hundred MB of short-lived AST
+		// data. With the 3GiB soft limit still active, deferring cyclic GC
+		// until the existing end-of-parse collection is consistently faster.
+		gcPercent = -1
+	}
 	if v := os.Getenv("SEA_GCPERCENT"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
+		if strings.EqualFold(v, "off") {
+			gcPercent = -1
+		} else if n, err := strconv.Atoi(v); err == nil {
 			gcPercent = n
 		}
 	}
@@ -883,6 +964,15 @@ func (cp *CompilerPipeline) ldDirect(objFile, outputBinary string) bool {
 		"-dynamic-linker", dynlinker, "-no-pie", "-z", "relro",
 	}
 	if useLLD {
+		// Four linker threads measured fastest for Bell's archive set on
+		// the 12-core host; lld's higher defaults add scheduling overhead.
+		threads := runtime.GOMAXPROCS(0)
+		if threads > 4 {
+			threads = 4
+		}
+		if threads > 0 {
+			args = append(args, "--threads="+strconv.Itoa(threads))
+		}
 		// lld doesn't inherit gcc's built-in -L paths; libc/m/libgcc
 		// would otherwise be "library not found".
 		seen := map[string]bool{}
@@ -1181,6 +1271,7 @@ func runCompiler() {
 
 	runMode := false
 	asmOnly := false
+	noPreprocess := false
 	outputFile := "a.out"
 
 	// .ahoy bridge state (all ignored for .c inputs).
@@ -1226,6 +1317,9 @@ func runCompiler() {
 			}
 		case arg == "-S":
 			asmOnly = true
+		case arg == "-no-preprocess":
+			// Input C is already preprocessed; skip phase 0 entirely.
+			noPreprocess = true
 		case arg == "-incremental" || arg == "-cache":
 			incremental = true
 		case arg == "-no-incremental":
@@ -1363,6 +1457,7 @@ func runCompiler() {
 	// .c incremental cache is opt-in and pointless for assembly-only output.
 	options.Incremental = incremental && !asmOnly
 	options.AsmOnly = asmOnly
+	options.NoPreprocess = noPreprocess
 
 	// Read source file
 	source, err := os.ReadFile(sourceFile)
@@ -1381,6 +1476,10 @@ func runCompiler() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Compilation error: %v\n", err)
 		os.Exit(1)
+	}
+	if compiler.headerCachePrefilled {
+		fmt.Println("Sea precompiled header cache prefilled")
+		return
 	}
 	if compiler.cacheHit {
 		fmt.Printf("\n✓ Cached build reused: %s\n", outputFile)

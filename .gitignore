@@ -7,3 +7,7 @@
 output/
 a.out
 gmon.out
+output.s
+
+# generated precompiled headers (build.sh recreates these)
+/header-cache/

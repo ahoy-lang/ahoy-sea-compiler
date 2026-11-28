@@ -417,6 +417,41 @@ func (l *Lexer) NextToken() Token {
 			pos++ // closing "
 		}
 		l.pos = pos
+		// C adjacent string literal concatenation: "a" "b" is one token
+		// "ab" (the token backend's call parser, and the AST parser's
+		// expression parser, both expect one literal per token).
+		for {
+			j := l.pos
+			for j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\n' || src[j] == '\r') {
+				if src[j] == '\n' {
+					l.line++
+				}
+				j++
+			}
+			if j >= n || src[j] != '"' {
+				break
+			}
+			start2 := j + 1
+			pos2 := start2
+			for pos2 < n && src[pos2] != '"' {
+				if src[pos2] == '\\' {
+					pos2 += 2
+					continue
+				}
+				if src[pos2] == '\n' {
+					l.line++
+				}
+				pos2++
+			}
+			if pos2 > n {
+				pos2 = n
+			}
+			lexeme += src[start2:pos2]
+			if pos2 < n {
+				pos2++
+			}
+			l.pos = pos2
+		}
 		return Token{Type: STRING, Lexeme: lexeme, Line: int32(startLine)}
 	}
 
@@ -587,8 +622,8 @@ func (l *Lexer) AllTokens() []Token {
 
 func allTokensParallel(source string) []Token {
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 16 {
-		workers = 16 // 2.5M tokens: more workers just copies more slices
+	if workers > 24 {
+		workers = 24 // more workers only duplicate chunk slices on current TUs
 	}
 	const chunkMin = 512 << 10
 	if workers < 2 || len(source) < chunkMin*2 {

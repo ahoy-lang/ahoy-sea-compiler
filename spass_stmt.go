@@ -44,7 +44,11 @@ func (f *funcState) genStmt(n *ASTNode) error {
 		return f.spStmtVarDecl(n)
 	case NodeExprStmt:
 		if len(n.Children) > 0 {
-			f.genRVal(n.Children[0])
+			if n.Children[0].Type == NodeAssignment {
+				f.exAssignDiscard(n.Children[0])
+			} else {
+				f.genRVal(n.Children[0])
+			}
 		}
 		f.spillAll()
 		return nil

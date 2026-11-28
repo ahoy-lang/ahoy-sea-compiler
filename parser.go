@@ -2,10 +2,9 @@ package main
 
 import (
 	"fmt"
-	"hash/fnv"
-	"io"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,28 +50,53 @@ const (
 	NodeSizeof
 )
 
+// Optional metadata is split out of ASTNode so expression-heavy unity files
+// do not pay ~180 bytes per node for fields used only by functions, loops, or
+// declarations. The anonymous embeddings preserve the existing field names at
+// use sites (fn.ReturnType, n.Dims, ...) without accessor calls in hot paths.
+type ASTFunctionMeta struct {
+	Params     []string
+	ParamTypes []string
+	ReturnType string
+	FnHash     uint64
+	FnCached   bool
+}
+
+type ASTLoopMeta struct {
+	ForInit *ASTNode
+	ForCond *ASTNode
+	ForIncr *ASTNode
+	ForBody *ASTNode
+}
+
+type ASTVarMeta struct {
+	ArraySize  int
+	Dims       []int
+	InitFields []string
+	IsGlobal   bool
+	Offset     int
+}
+
 type ASTNode struct {
 	Type     NodeType
 	Children []*ASTNode
 
-	// Metadata
+	*ASTFunctionMeta
+	*ASTLoopMeta
+	*ASTVarMeta
+
+	// Metadata common to expressions/statements.
 	Value    string
 	DataType string
-	IntValue int // For number literals
 
-	// For function nodes
-	Name       string
-	Params     []string
-	ParamTypes []string
-	ReturnType string
+	// Function and direct-call name.
+	Name string
 
 	// For operators
 	Operator string
 
-	// For variables
-	VarName  string
-	IsGlobal bool
-	Offset   int
+	// For variables and identifiers
+	VarName string
 
 	// For member access
 	MemberName string // Name of the member being accessed
@@ -81,20 +105,6 @@ type ASTNode struct {
 	// For indirect calls (e.g. cb.fn()): the function-valued expression.
 	// Nil for direct calls, which use Name.
 	Target *ASTNode
-
-	// For loop slots (set by parseFor; explicit so omitted init/cond/incr
-	// can't shift positions and be misclassified).
-	ForInit *ASTNode
-	ForCond *ASTNode
-	ForIncr *ASTNode
-	ForBody *ASTNode
-
-	// For arrays and pointers
-	ArraySize int   // Size of array (0 if not an array)
-	Dims      []int // Per-dimension sizes for multi-dim arrays
-
-	// For compound literals
-	InitFields []string // Field names for designated initializers
 
 	// NoScope marks synthetic multi-declarator Blocks from parseVarDecl
 	// (`float cs = .., sn = ..;` returns Block{cs, sn}) which are NOT a
@@ -107,40 +117,41 @@ type ASTNode struct {
 	// `static` declaration. Both fit in the struct's tail padding.
 	HasVaStart      bool
 	HasStaticLocals bool
-
-	// FnHash is a content hash of this function's signature and body
-	// tokens, computed while the token stream is still alive. The
-	// function-level codegen cache uses it to skip unchanged functions.
-	FnHash uint64
-
-	Line int
 }
 
 // hashFnTokens hashes a function's signature and body token range. Only
 // token types and lexemes are mixed (not line numbers), so #line-only
 // changes don't invalidate cached machine code.
 func hashFnTokens(name, ret string, params, ptypes []string, toks []Token, bs, be int) uint64 {
-	h := fnv.New64a()
-	io.WriteString(h, name)
-	h.Write([]byte{0})
-	io.WriteString(h, ret)
-	h.Write([]byte{0})
+	const offset = uint64(14695981039346656037)
+	const prime = uint64(1099511628211)
+	h := offset
+	mix := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime
+		}
+		h ^= 0
+		h *= prime
+	}
+	mix(name)
+	mix(ret)
 	for i := range params {
-		io.WriteString(h, ptypes[i])
-		h.Write([]byte{0})
-		io.WriteString(h, params[i])
-		h.Write([]byte{0})
+		mix(ptypes[i])
+		mix(params[i])
 	}
 	if bs < 0 {
 		bs, be = 0, -1
 	}
 	for i := bs; i <= be && i < len(toks); i++ {
 		t := uint16(toks[i].Type)
-		h.Write([]byte{byte(t), byte(t >> 8)})
-		io.WriteString(h, toks[i].Lexeme)
-		h.Write([]byte{0})
+		h ^= uint64(byte(t))
+		h *= prime
+		h ^= uint64(byte(t >> 8))
+		h *= prime
+		mix(toks[i].Lexeme)
 	}
-	return h.Sum64()
+	return h
 }
 
 // StructMember represents a member of a struct
@@ -191,6 +202,31 @@ type Parser struct {
 	// Used by the token backend, which compiles bodies itself from tokens.
 	skipBodies bool
 	bodyTasks  []bodyTask
+	// cachedFns maps function name -> cached FnHash. Bodies whose name and
+	// hash both match are not parsed at all (their AST is never consumed:
+	// genTU emits cached machine code). Loaded from the compiler-keyed
+	// function index immediately after the signature pass.
+	cachedFns map[string]uint64
+	// deferFnHash is set on a cold function-cache build. Body hashes are then
+	// computed by the parallel body workers instead of the serial signature
+	// pass; warm builds still hash early so cached bodies can be skipped.
+	deferFnHash bool
+	// Snapshot of symbol tables at the end of the signature pass, before
+	// any function body is parsed. Body parsing adds function-local types
+	// (e.g. __anon_union_*) to the shared maps; those must not affect the
+	// TU digest used by the function cache, otherwise skipping a cached
+	// body changes the digest and invalidates every cached function.
+	sigStructs  map[string]*StructDef
+	sigTypedefs map[string]string
+	sigEnums    map[string]int
+	// sigDigest hashes the signature-pass snapshot. It gates the function
+	// index: if shared state changes (e.g. a struct layout), the index is
+	// ignored so bodies are parsed and code regenerated rather than
+	// skipped into an empty cache miss.
+	sigDigest uint64
+	// multiRetCompounds records only compound literals that need synthesized
+	// layouts for Ahoy's generated `*_return` structs.
+	multiRetCompounds []*ASTNode
 }
 
 // bodyTask is one function body to parse in parallel: placeholder is the
@@ -204,15 +240,23 @@ type bodyTask struct {
 	name        string
 	bodyStart   int
 	bodyEnd     int
-	err         error
-	errLine     int // preprocessed-source line where parsing stopped (crash report)
-	structs     map[string]*StructDef
-	typedefs    map[string]string
-	enums       map[string]int
+	// needBody is set when the body contains a `static` local or a
+	// va_start call; those need AST-level symbol collection, so such
+	// bodies are never skipped even when their FnHash is cached.
+	needBody bool
+	err      error
+	errLine  int // preprocessed-source line where parsing stopped (crash report)
+	structs  map[string]*StructDef
+	typedefs map[string]string
+	enums    map[string]int
 }
 
-// nodeArena bump-allocates AST nodes in fixed 512-node blocks. Blocks
-// never move, so interior pointers keep them alive after parsing.
+// nodeArena bump-allocates AST nodes in fixed blocks. Blocks never move and
+// slots are never reused, so every new slot is already zeroed. Copying an
+// entire ASTNode literal into it needlessly writes all of the nil/zero fields
+// (and triggers write barriers for nil pointers). Copy only populated fields;
+// this keeps allocation semantics identical while avoiding hundreds of MB of
+// redundant stores on large unity files.
 type nodeArena struct {
 	blocks [][]ASTNode
 	buf    []ASTNode
@@ -220,15 +264,125 @@ type nodeArena struct {
 }
 
 func (a *nodeArena) alloc(n ASTNode) *ASTNode {
-	const block = 512
+	const block = 4096
 	if a.idx >= len(a.buf) {
 		a.buf = make([]ASTNode, block)
 		a.blocks = append(a.blocks, a.buf)
 		a.idx = 0
 	}
-	a.buf[a.idx] = n
+	p := &a.buf[a.idx]
 	a.idx++
-	return &a.buf[a.idx-1]
+	p.Type = n.Type
+	// Expression-heavy nodes have a small, fixed field set. Dispatching once
+	// avoids testing a dozen mostly-empty fields for every identifier, call,
+	// and binary operator in a large TU. Uncommon shapes retain the generic
+	// populated-field copy below.
+	switch n.Type {
+	case NodeIdentifier:
+		p.VarName = n.VarName
+	case NodeNumber:
+		p.Value = n.Value
+		p.DataType = n.DataType
+	case NodeString:
+		p.Value = n.Value
+	case NodeBinaryOp, NodeUnaryOp, NodeAssignment:
+		p.Children = n.Children
+		p.Operator = n.Operator
+	case NodeCall:
+		p.Children = n.Children
+		p.Name = n.Name
+		p.Target = n.Target
+	case NodeMemberAccess:
+		p.Children = n.Children
+		p.Operator = n.Operator
+		p.MemberName = n.MemberName
+		p.IsPointer = n.IsPointer
+	case NodeArrayAccess, NodeAddressOf, NodeDereference, NodeComma, NodeExprStmt,
+		NodeReturn, NodeIf, NodeWhile, NodeDoWhile, NodeSwitch:
+		p.Children = n.Children
+	case NodeCast, NodeSizeof:
+		p.Children = n.Children
+		p.DataType = n.DataType
+	case NodeVarDecl:
+		p.Children = n.Children
+		p.DataType = n.DataType
+		p.VarName = n.VarName
+		p.ASTVarMeta = n.ASTVarMeta
+	case NodeFunction:
+		p.Children = n.Children
+		p.Name = n.Name
+		p.ASTFunctionMeta = n.ASTFunctionMeta
+		p.ASTVarMeta = n.ASTVarMeta
+	case NodeBlock, NodeProgram:
+		p.Children = n.Children
+		p.NoScope = n.NoScope
+	case NodeFor:
+		p.Children = n.Children
+		p.ASTLoopMeta = n.ASTLoopMeta
+	case NodeCase:
+		p.Children = n.Children
+		p.Value = n.Value
+	case NodeGoto, NodeLabel:
+		p.Value = n.Value
+	case NodeOffsetof:
+		p.Value = n.Value
+		p.DataType = n.DataType
+	case NodeCompoundLiteral:
+		p.Children = n.Children
+		p.DataType = n.DataType
+		p.ASTVarMeta = n.ASTVarMeta
+	case NodeTernary:
+		p.Children = n.Children
+	case NodeBreak, NodeContinue:
+		// Type only.
+	default:
+		if n.Children != nil {
+			p.Children = n.Children
+		}
+		if n.Value != "" {
+			p.Value = n.Value
+		}
+		if n.DataType != "" {
+			p.DataType = n.DataType
+		}
+		if n.ASTFunctionMeta != nil {
+			p.ASTFunctionMeta = n.ASTFunctionMeta
+		}
+		if n.ASTLoopMeta != nil {
+			p.ASTLoopMeta = n.ASTLoopMeta
+		}
+		if n.ASTVarMeta != nil {
+			p.ASTVarMeta = n.ASTVarMeta
+		}
+		if n.Name != "" {
+			p.Name = n.Name
+		}
+		if n.Operator != "" {
+			p.Operator = n.Operator
+		}
+		if n.VarName != "" {
+			p.VarName = n.VarName
+		}
+		if n.MemberName != "" {
+			p.MemberName = n.MemberName
+		}
+		if n.IsPointer {
+			p.IsPointer = true
+		}
+		if n.Target != nil {
+			p.Target = n.Target
+		}
+		if n.NoScope {
+			p.NoScope = true
+		}
+		if n.HasVaStart {
+			p.HasVaStart = true
+		}
+		if n.HasStaticLocals {
+			p.HasStaticLocals = true
+		}
+	}
+	return p
 }
 
 func (p *Parser) newNode(n ASTNode) *ASTNode {
@@ -818,6 +972,12 @@ func (p *Parser) parseParallel() (*ASTNode, error) {
 
 	p.parallelBodies = true
 	p.bodyTasks = nil
+	if fnCacheEnabled() && !p.skipBodies {
+		initFnCompilerHash()
+		if _, err := os.Stat(fnIndexPath(fnCompilerHash)); os.IsNotExist(err) {
+			p.deferFnHash = true
+		}
+	}
 
 	parseStart := time.Now()
 	iterCount := 0
@@ -856,8 +1016,51 @@ func (p *Parser) parseParallel() (*ASTNode, error) {
 	}
 	p.parallelBodies = false
 
+	// Snapshot the signature-pass symbol tables only when the function cache
+	// is active. Cold/no-cache builds never consume these digests.
+	if fnCacheEnabled() {
+		p.sigStructs = make(map[string]*StructDef, len(p.structs))
+		for k, v := range p.structs {
+			p.sigStructs[k] = v
+		}
+		p.sigTypedefs = make(map[string]string, len(p.typedefs))
+		for k, v := range p.typedefs {
+			p.sigTypedefs[k] = v
+		}
+		p.sigEnums = make(map[string]int, len(p.enums))
+		for k, v := range p.enums {
+			p.sigEnums[k] = v
+		}
+		p.sigDigest = p.computeSigDigest()
+	}
+
 	if os.Getenv("SEA_PHASE_TIMING") != "" {
 		fmt.Fprintf(os.Stderr, "SEA_PHASE parse_signatures=%v\n", time.Since(parseStart))
+	}
+	// Function-level cache: load the compiler-keyed name/hash index and
+	// drop body-parse tasks for functions that already have cached machine
+	// code. genGlobalPass admits these via FnCached and genTU reuses the
+	// cached fres, so their AST body would only be thrown away.
+	if fnCacheEnabled() && !p.deferFnHash && !p.skipBodies && len(p.bodyTasks) > 0 && p.cachedFns == nil {
+		initFnCompilerHash()
+		p.cachedFns = loadFnIndex(fnCompilerHash, p.sigDigest)
+	}
+	if len(p.cachedFns) > 0 && len(p.bodyTasks) > 0 {
+		kept := p.bodyTasks[:0]
+		skipped := 0
+		for i := range p.bodyTasks {
+			t := &p.bodyTasks[i]
+			if h, ok := p.cachedFns[t.name]; ok && h == t.placeholder.FnHash && !t.needBody {
+				t.placeholder.FnCached = true
+				skipped++
+				continue
+			}
+			kept = append(kept, *t)
+		}
+		p.bodyTasks = kept
+		if os.Getenv("SEA_FNCACHE_DBG") != "" {
+			fmt.Fprintf(os.Stderr, "SEA_FNCACHE body-skip=%d kept=%d\n", skipped, len(kept))
+		}
 	}
 	if len(p.bodyTasks) > 0 && !p.skipBodies {
 		progressPhase("parse-bodies")
@@ -954,9 +1157,10 @@ func (p *Parser) parseBodiesParallel() {
 	var wg sync.WaitGroup
 	// Per-worker tables for merging after (workers accumulate locals).
 	type workerTables struct {
-		structs  map[string]*StructDef
-		typedefs map[string]string
-		enums    map[string]int
+		structs   map[string]*StructDef
+		typedefs  map[string]string
+		enums     map[string]int
+		compounds []*ASTNode
 	}
 	wtabs := make([]workerTables, workers)
 	for w := 0; w < workers; w++ {
@@ -978,6 +1182,7 @@ func (p *Parser) parseBodiesParallel() {
 				wenums[k] = v
 			}
 			wArena := &nodeArena{}
+			wcompounds := []*ASTNode{}
 			for j := range jobs {
 				t := &tasks[j]
 				// Zero-copy slice ({...}), no EOF terminator needed:
@@ -995,12 +1200,17 @@ func (p *Parser) parseBodiesParallel() {
 					arena:    wArena,
 				}
 				body, err := wp.parseBlock()
+				wcompounds = append(wcompounds, wp.multiRetCompounds...)
 				if err != nil {
 					t.err = err
 					t.errLine = int(wp.current().Line)
 					continue
 				}
 				t.placeholder.Children = []*ASTNode{body}
+				if p.deferFnHash {
+					fn := t.placeholder
+					t.placeholder.FnHash = hashFnTokens(t.name, fn.ReturnType, fn.Params, fn.ParamTypes, btoks, 0, len(btoks)-1)
+				}
 				if len(wp.errors) > 0 {
 					t.err = wp.errors[0]
 					t.errLine = int(wp.current().Line)
@@ -1009,6 +1219,7 @@ func (p *Parser) parseBodiesParallel() {
 			wtabs[w].structs = wstructs
 			wtabs[w].typedefs = wtypedefs
 			wtabs[w].enums = wenums
+			wtabs[w].compounds = wcompounds
 		}(w)
 	}
 	for j := range tasks {
@@ -1037,6 +1248,7 @@ func (p *Parser) parseBodiesParallel() {
 				p.enums[k] = v
 			}
 		}
+		p.multiRetCompounds = append(p.multiRetCompounds, wtabs[w].compounds...)
 	}
 	for i := range tasks {
 		if tasks[i].err != nil {
@@ -1046,6 +1258,89 @@ func (p *Parser) parseBodiesParallel() {
 			p.recordError(fmt.Errorf("error parsing function '%s' body: %w", tasks[i].name, tasks[i].err))
 		}
 	}
+}
+
+// computeSigDigest hashes shared state visible at the end of the signature
+// pass. Function bodies (and the function-local types they introduce) are
+// excluded so the digest is stable whether or not bodies are parsed.
+func (p *Parser) computeSigDigest() uint64 {
+	h := newFastFNV64()
+	snames := make([]string, 0, len(p.sigStructs))
+	for n := range p.sigStructs {
+		snames = append(snames, n)
+	}
+	sort.Strings(snames)
+	for _, n := range snames {
+		d := p.sigStructs[n]
+		if d == nil || d.Align == 0 || strings.HasPrefix(n, "__anon_") {
+			continue
+		}
+		h.str("S")
+		h.str(n)
+		h.integer(d.Size)
+		h.byte(0)
+		h.integer(d.Align)
+		h.byte(0)
+		for _, m := range d.Members {
+			h.str("M")
+			h.str(m.Name)
+			h.str(m.Type)
+			h.integer(m.Offset)
+			h.byte(0)
+			h.integer(m.Size)
+			h.byte(0)
+		}
+	}
+	tnames := make([]string, 0, len(p.sigTypedefs))
+	for n := range p.sigTypedefs {
+		tnames = append(tnames, n)
+	}
+	sort.Strings(tnames)
+	for _, n := range tnames {
+		if strings.HasPrefix(n, "__anon_") {
+			continue
+		}
+		h.str("T")
+		h.str(n)
+		h.str(p.sigTypedefs[n])
+	}
+	en := make([]string, 0, len(p.sigEnums))
+	for n := range p.sigEnums {
+		en = append(en, n)
+	}
+	sort.Strings(en)
+	for _, n := range en {
+		h.str("E")
+		h.str(n)
+		h.integer(p.sigEnums[n])
+		h.byte(0)
+	}
+	for _, t := range p.bodyTasks {
+		fn := t.placeholder
+		h.str("F")
+		h.str(fn.Name)
+		h.str(fn.ReturnType)
+		h.list(fn.Params)
+		h.list(fn.ParamTypes)
+	}
+	return h.sum()
+}
+
+// bodyNeedsAST reports whether a body must be parsed even when its machine
+// code is cached. Block-scope `static` declarations and va_start calls need
+// AST-level symbol collection (collectStaticLocals / HasVaStart), which the
+// cached fres alone cannot recreate.
+func bodyNeedsAST(toks []Token, bs, be int) bool {
+	for i := bs; i <= be && i < len(toks); i++ {
+		t := &toks[i]
+		if t.Type == STATIC {
+			return true
+		}
+		if t.Type == IDENTIFIER && (t.Lexeme == "va_start" || t.Lexeme == "__builtin_va_start") {
+			return true
+		}
+	}
+	return false
 }
 
 // parseOneBody parses a single recorded body sequentially (tiny-TU fast
@@ -1063,12 +1358,17 @@ func (p *Parser) parseOneBody(t *bodyTask) {
 		enums:    p.enums,
 	}
 	body, err := wp.parseBlock()
+	p.multiRetCompounds = append(p.multiRetCompounds, wp.multiRetCompounds...)
 	if err != nil {
 		t.err = err
 		t.errLine = int(wp.current().Line)
 		return
 	}
 	t.placeholder.Children = []*ASTNode{body}
+	if p.deferFnHash {
+		fn := t.placeholder
+		t.placeholder.FnHash = hashFnTokens(t.name, fn.ReturnType, fn.Params, fn.ParamTypes, btoks, 0, len(btoks)-1)
+	}
 	if len(wp.errors) > 0 {
 		t.err = wp.errors[0]
 		t.errLine = int(wp.current().Line)
@@ -1128,6 +1428,18 @@ func (p *Parser) parseTypedefDecl() error {
 			}
 		}
 
+		// A pointer typedef to a named struct: `typedef struct Name *Alias;`.
+		// Without consuming the stars, the leftover `*Alias;` is parsed as a
+		// global variable declaration, emitting a bogus symbol (and breaking
+		// multi-TU linking with duplicate definitions).
+		ptrStars := 0
+		for p.match1(STAR) || p.match1(CONST) {
+			if p.current().Type == STAR {
+				ptrStars++
+			}
+			p.step()
+		}
+
 		// Get the typedef alias name
 		if p.match1(IDENTIFIER) {
 			aliasName = p.current().Lexeme
@@ -1136,7 +1448,11 @@ func (p *Parser) parseTypedefDecl() error {
 
 		// Register the typedef
 		if aliasName != "" {
-			p.typedefs[aliasName] = kind + " " + structName
+			base := kind + " " + structName
+			if ptrStars > 0 {
+				base += " " + strings.Repeat("*", ptrStars)
+			}
+			p.typedefs[aliasName] = base
 		}
 
 		if p.match1(SEMICOLON) {
@@ -2000,7 +2316,8 @@ func (p *Parser) parseFunction(name string, returnType string) (*ASTNode, error)
 		if bs < 0 {
 			return node, nil
 		}
-		p.bodyTasks = append(p.bodyTasks, bodyTask{placeholder: node, name: name, bodyStart: bs, bodyEnd: be})
+		p.bodyTasks = append(p.bodyTasks, bodyTask{placeholder: node, name: name, bodyStart: bs, bodyEnd: be,
+			needBody: fnCacheEnabled() && bodyNeedsAST(p.tokens, bs, be)})
 		return node, nil
 	}
 	if envSeaParse {
@@ -2141,23 +2458,19 @@ func (p *Parser) parseFunction(name string, returnType string) (*ASTNode, error)
 		p.step()
 		// Return a function node marked as external
 		return p.newNode(ASTNode{
-			Type:       NodeFunction,
-			Name:       name,
-			ReturnType: returnType,
-			Params:     params,
-			ParamTypes: paramTypes,
-			IsGlobal:   true, // Mark as external
-			Children:   nil,  // No body
+			Type:            NodeFunction,
+			Name:            name,
+			ASTFunctionMeta: &ASTFunctionMeta{ReturnType: returnType, Params: params, ParamTypes: paramTypes},
+			ASTVarMeta:      &ASTVarMeta{IsGlobal: true},
+			Children:        nil, // No body
 		}), nil
 	}
 
 	// Parse body
 	fnNode := p.newNode(ASTNode{
-		Type:       NodeFunction,
-		Name:       name,
-		ReturnType: returnType,
-		Params:     params,
-		ParamTypes: paramTypes,
+		Type:            NodeFunction,
+		Name:            name,
+		ASTFunctionMeta: &ASTFunctionMeta{ReturnType: returnType, Params: params, ParamTypes: paramTypes},
 	})
 	bodyStart := p.pos
 	prevFunc := p.curFunc
@@ -2167,7 +2480,9 @@ func (p *Parser) parseFunction(name string, returnType string) (*ASTNode, error)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing function '%s' body: %w (at token '%s', line %d)", name, err, p.current().Lexeme, p.current().Line)
 	}
-	fnNode.FnHash = hashFnTokens(name, returnType, params, paramTypes, p.tokens, bodyStart, p.pos-1)
+	if fnCacheEnabled() {
+		fnNode.FnHash = hashFnTokens(name, returnType, params, paramTypes, p.tokens, bodyStart, p.pos-1)
+	}
 	fnNode.Children = []*ASTNode{body}
 	return fnNode, nil
 }
@@ -2295,13 +2610,11 @@ func (p *Parser) parseFunctionSignatureRange(name string, returnType string) (no
 	if p.match1(SEMICOLON) {
 		p.step()
 		return p.newNode(ASTNode{
-			Type:       NodeFunction,
-			Name:       name,
-			ReturnType: returnType,
-			Params:     params,
-			ParamTypes: paramTypes,
-			IsGlobal:   true,
-			Children:   nil,
+			Type:            NodeFunction,
+			Name:            name,
+			ASTFunctionMeta: &ASTFunctionMeta{ReturnType: returnType, Params: params, ParamTypes: paramTypes},
+			ASTVarMeta:      &ASTVarMeta{IsGlobal: true},
+			Children:        nil,
 		}), -1, -1, nil
 	}
 
@@ -2330,13 +2643,13 @@ func (p *Parser) parseFunctionSignatureRange(name string, returnType string) (no
 	}
 	p.pos = bodyEnd + 1
 	fnNode := p.newNode(ASTNode{
-		Type:       NodeFunction,
-		Name:       name,
-		ReturnType: returnType,
-		Params:     params,
-		ParamTypes: paramTypes,
+		Type:            NodeFunction,
+		Name:            name,
+		ASTFunctionMeta: &ASTFunctionMeta{ReturnType: returnType, Params: params, ParamTypes: paramTypes},
 	})
-	fnNode.FnHash = hashFnTokens(name, returnType, params, paramTypes, p.tokens, bodyStart, bodyEnd)
+	if fnCacheEnabled() && !p.deferFnHash {
+		fnNode.FnHash = hashFnTokens(name, returnType, params, paramTypes, p.tokens, bodyStart, bodyEnd)
+	}
 	return fnNode, bodyStart, bodyEnd, nil
 }
 
@@ -2450,13 +2763,11 @@ func (p *Parser) parseGlobalDeclarator(name string, declType string, dataType st
 		arraySize = total
 	}
 	return p.newNode(ASTNode{
-		Type:      NodeVarDecl,
-		VarName:   name,
-		DataType:  declType,
-		IsGlobal:  true,
-		Children:  children,
-		Dims:      dims,
-		ArraySize: arraySize,
+		Type:       NodeVarDecl,
+		VarName:    name,
+		DataType:   declType,
+		ASTVarMeta: &ASTVarMeta{IsGlobal: true, Dims: dims, ArraySize: arraySize},
+		Children:   children,
 	}), nil
 }
 
@@ -2685,7 +2996,7 @@ func (p *Parser) evalConstInt(node *ASTNode) (int, bool) {
 		if v, err := strconv.ParseInt(node.Value, 0, 64); err == nil {
 			return int(v), true
 		}
-		return node.IntValue, true
+		return 0, false
 	case NodeIdentifier:
 		if v, ok := p.enums[node.VarName]; ok {
 			return v, true
@@ -2874,9 +3185,10 @@ func (p *Parser) parseVarDecl() (*ASTNode, error) {
 		}
 
 		node := p.newNode(ASTNode{
-			Type:     NodeVarDecl,
-			VarName:  varName,
-			DataType: declType,
+			Type:       NodeVarDecl,
+			VarName:    varName,
+			DataType:   declType,
+			ASTVarMeta: &ASTVarMeta{},
 		})
 
 		// Handle array declaration (multi-dim): int arr[10][20]
@@ -2948,7 +3260,7 @@ func (p *Parser) parseVarDecl() (*ASTNode, error) {
 
 		// Unsize arrays infer from brace init: `int a[] = {1,2,3}`.
 		// (Structs excluded: `struct P p = {1,2}` is not an array.)
-		if len(node.Dims) == 0 && len(node.Children) > 0 &&
+		if isArrayDecl && len(node.Dims) == 0 && len(node.Children) > 0 &&
 			node.Children[0].Type == NodeCompoundLiteral && !p.isStructTypeName(declType) {
 			allPos := true
 			for _, f := range node.Children[0].InitFields {
@@ -3195,12 +3507,9 @@ func (p *Parser) parseFor() (*ASTNode, error) {
 	children = append(children, body)
 
 	return p.newNode(ASTNode{
-		Type:     NodeFor,
-		Children: children,
-		ForInit:  init,
-		ForCond:  cond,
-		ForIncr:  incr,
-		ForBody:  body,
+		Type:        NodeFor,
+		Children:    children,
+		ASTLoopMeta: &ASTLoopMeta{ForInit: init, ForCond: cond, ForIncr: incr, ForBody: body},
 	}), nil
 }
 
@@ -3355,11 +3664,7 @@ func (p *Parser) parseAssignment() (*ASTNode, error) {
 			return nil, err
 		}
 
-		return p.newNode(ASTNode{
-			Type:     NodeAssignment,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		}), nil
+		return p.newNode(ASTNode{Type: NodeAssignment, Operator: op, Children: []*ASTNode{left, right}}), nil
 	}
 
 	return left, nil
@@ -3389,10 +3694,7 @@ func (p *Parser) parseTernary() (*ASTNode, error) {
 			return nil, err
 		}
 
-		return p.newNode(ASTNode{
-			Type:     NodeTernary,
-			Children: []*ASTNode{cond, thenExpr, elseExpr},
-		}), nil
+		return p.newNode(ASTNode{Type: NodeTernary, Children: []*ASTNode{cond, thenExpr, elseExpr}}), nil
 	}
 
 	return cond, nil
@@ -3413,11 +3715,7 @@ func (p *Parser) parseLogicalOr() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3438,11 +3736,7 @@ func (p *Parser) parseLogicalAnd() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3463,11 +3757,7 @@ func (p *Parser) parseBitwiseOr() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3488,11 +3778,7 @@ func (p *Parser) parseBitwiseXor() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3513,11 +3799,7 @@ func (p *Parser) parseBitwiseAnd() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3538,11 +3820,7 @@ func (p *Parser) parseEquality() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3563,11 +3841,7 @@ func (p *Parser) parseComparison() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3588,11 +3862,7 @@ func (p *Parser) parseShift() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3613,11 +3883,7 @@ func (p *Parser) parseAdditive() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3638,11 +3904,7 @@ func (p *Parser) parseMultiplicative() (*ASTNode, error) {
 			return nil, err
 		}
 
-		left = p.newNode(ASTNode{
-			Type:     NodeBinaryOp,
-			Operator: op,
-			Children: []*ASTNode{left, right},
-		})
+		left = p.newNode(ASTNode{Type: NodeBinaryOp, Operator: op, Children: []*ASTNode{left, right}})
 	}
 
 	return left, nil
@@ -3658,11 +3920,7 @@ func (p *Parser) parseUnary() (*ASTNode, error) {
 			return nil, err
 		}
 
-		return p.newNode(ASTNode{
-			Type:     NodeUnaryOp,
-			Operator: op,
-			Children: []*ASTNode{operand},
-		}), nil
+		return p.newNode(ASTNode{Type: NodeUnaryOp, Operator: op, Children: []*ASTNode{operand}}), nil
 	}
 
 	return p.parsePostfix()
@@ -3678,11 +3936,7 @@ func (p *Parser) parsePostfix() (*ASTNode, error) {
 		if p.match2(INC, DEC) {
 			op := p.current().Lexeme
 			p.step()
-			left = p.newNode(ASTNode{
-				Type:     NodeUnaryOp,
-				Operator: op + "_post",
-				Children: []*ASTNode{left},
-			})
+			left = p.newNode(ASTNode{Type: NodeUnaryOp, Operator: op + "_post", Children: []*ASTNode{left}})
 		} else if p.match1(LBRACKET) {
 			p.step()
 			index, err := p.parseExpression()
@@ -3693,10 +3947,7 @@ func (p *Parser) parsePostfix() (*ASTNode, error) {
 				return nil, fmt.Errorf("expected ]")
 			}
 			p.step()
-			left = p.newNode(ASTNode{
-				Type:     NodeArrayAccess,
-				Children: []*ASTNode{left, index},
-			})
+			left = p.newNode(ASTNode{Type: NodeArrayAccess, Children: []*ASTNode{left, index}})
 		} else if p.match2(DOT, ARROW) {
 			op := p.current().Lexeme
 			p.step()
@@ -3705,13 +3956,7 @@ func (p *Parser) parsePostfix() (*ASTNode, error) {
 			}
 			member := p.current().Lexeme
 			p.step()
-			left = p.newNode(ASTNode{
-				Type:       NodeMemberAccess,
-				Operator:   op,
-				MemberName: member,
-				IsPointer:  (op == "->"),
-				Children:   []*ASTNode{left},
-			})
+			left = p.newNode(ASTNode{Type: NodeMemberAccess, Operator: op, MemberName: member, IsPointer: op == "->", Children: []*ASTNode{left}})
 		} else if p.match1(LPAREN) {
 			// Call through any postfix expression: fn(), cb.fn(), (*fp)().
 			p.step()
@@ -3748,13 +3993,8 @@ func (p *Parser) parsePrimary() (*ASTNode, error) {
 		value := p.current().Lexeme
 		p.step()
 		value, dataType := typeNumberLiteral(value)
-		// IntValue is only a fallback for evalConstInt/spass when Value
-		// is empty (sizeof-folded constants set Value); normal literals
-		// keep Value and skip Atoi entirely (Atoi fails on hex anyway,
-		// returning 0, and costs a full parse per literal).
-		// NOTE: arena newNode disabled — fixed 8k-chunk append caused
-		// O(n^2) copying (unity 200k nodes → 780MB copies, 416→1001ms).
-		// Next: doubling/chunked arena (see next steps).
+		// Number literals keep their original spelling; constant folding
+		// parses it only when a compile-time integer is required.
 		return p.newNode(ASTNode{
 			Type:     NodeNumber,
 			Value:    value,
@@ -3813,9 +4053,8 @@ func (p *Parser) parsePrimary() (*ASTNode, error) {
 		p.step()
 
 		return p.newNode(ASTNode{
-			Type:     NodeNumber,
-			Value:    strconv.Itoa(sizeVal),
-			IntValue: sizeVal,
+			Type:  NodeNumber,
+			Value: strconv.Itoa(sizeVal),
 		}), nil
 	}
 
@@ -3996,8 +4235,9 @@ func (p *Parser) parsePrimary() (*ASTNode, error) {
 			// Peek ahead: after the identifier, what comes next?
 			if p.pos+1 < len(p.tokens) {
 				nextToken := p.tokens[p.pos+1]
-				if nextToken.Type == STAR || nextToken.Type == RPAREN {
-					// (TypeName*) or (TypeName) - likely a cast
+				if nextToken.Type == STAR || nextToken.Type == RPAREN || nextToken.Type == LBRACKET {
+					// (TypeName*), (TypeName), or an array compound literal
+					// such as (intptr_t[]){...}.
 					isCast = true
 				} else if nextToken.Type == LPAREN && p.pos+2 < len(p.tokens) && p.tokens[p.pos+2].Type == STAR {
 					// (TypeName (*)(...)) - function-pointer cast
@@ -4009,6 +4249,25 @@ func (p *Parser) parsePrimary() (*ASTNode, error) {
 		if isCast {
 			// Parse as cast
 			castType := p.parseType()
+			// Array compound literals carry their declarator suffix inside
+			// the parentheses: (T[]){...}, (T[4]){...}. parseType handles
+			// the element type; preserve the brackets for exCompound.
+			for p.match1(LBRACKET) {
+				castType += "["
+				p.step()
+				if !p.match1(RBRACKET) {
+					dim, derr := p.parseExpression()
+					if derr != nil {
+						return nil, derr
+					}
+					castType += dim.Value
+				}
+				if !p.match1(RBRACKET) {
+					return nil, fmt.Errorf("expected ] in array compound literal type")
+				}
+				castType += "]"
+				p.step()
+			}
 			if p.match1(LPAREN) {
 				// Function-pointer cast: (ret (*)(params)). The value
 				// passes through (all pointers are addresses); the type
@@ -4210,12 +4469,14 @@ func (p *Parser) parseArrayInitializer(elemType string) (*ASTNode, error) {
 	}
 	p.step()
 
-	return p.newNode(ASTNode{
+	node := p.newNode(ASTNode{
 		Type:       NodeCompoundLiteral,
 		DataType:   elemType,
-		InitFields: make([]string, len(initValues)), // all positional
+		ASTVarMeta: &ASTVarMeta{InitFields: make([]string, len(initValues))}, // all positional
 		Children:   initValues,
-	}), nil
+	})
+	p.multiRetCompounds = append(p.multiRetCompounds, node)
+	return node, nil
 }
 
 func (p *Parser) parseCompoundLiteral(typeName string) (*ASTNode, error) {
@@ -4327,12 +4588,14 @@ func (p *Parser) parseCompoundLiteral(typeName string) (*ASTNode, error) {
 	}
 	p.step()
 
-	return p.newNode(ASTNode{
+	node := p.newNode(ASTNode{
 		Type:       NodeCompoundLiteral,
 		DataType:   resolvedType,
-		InitFields: initFields,
+		ASTVarMeta: &ASTVarMeta{InitFields: initFields},
 		Children:   initValues,
-	}), nil
+	})
+	p.multiRetCompounds = append(p.multiRetCompounds, node)
+	return node, nil
 }
 
 func (p *Parser) parseStatementExpression() (*ASTNode, error) {
