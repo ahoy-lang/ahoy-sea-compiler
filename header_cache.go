@@ -348,7 +348,7 @@ func (cp *CompilerPipeline) tryPrecompiledHeader() (bool, error) {
 			return false, buildErr
 		}
 		data = built
-		_, _, parallelBody := largestStateFreeGap(body)
+		_, _, parallelBody := largestConditionalGap(body, 0)
 		data.SerialBody = !parallelBody
 		saveHeaderCache(cachePath, data)
 	}
@@ -376,12 +376,18 @@ func (cp *CompilerPipeline) tryPrecompiledHeader() (bool, error) {
 		return true, err
 	}
 	commonSource := unsafe.String(unsafe.SliceData(commonPP), len(commonPP))
-	commonParser := NewParser(commonSource)
-	commonAST, err := commonParser.Parse()
-	if err != nil {
-		return true, err
+	commonParseStart := time.Now()
+	type commonParseResult struct {
+		parser *Parser
+		ast    *ASTNode
+		err    error
 	}
-	t2 := time.Now()
+	commonDone := make(chan commonParseResult, 1)
+	go func() {
+		parser := NewParser(commonSource)
+		ast, err := parser.Parse()
+		commonDone <- commonParseResult{parser: parser, ast: ast, err: err}
+	}()
 	pp := restoreHeaderPreprocessor(data, cp.options)
 	var bodyTokens []Token
 	if data.SerialBody {
@@ -396,18 +402,24 @@ func (cp *CompilerPipeline) tryPrecompiledHeader() (bool, error) {
 			return true, err
 		}
 	}
+	bodyTokensAt := time.Now()
+	commonResult := <-commonDone
+	commonAt := time.Now()
+	if commonResult.err != nil {
+		return true, commonResult.err
+	}
 	bp := NewParserFromTokens(bodyTokens)
 	bp.posBase = 1 << 30
-	bp.structs = cloneStructDefs(commonParser.structs)
-	bp.typedefs = maps.Clone(commonParser.typedefs)
-	bp.enums = maps.Clone(commonParser.enums)
+	bp.structs = cloneStructDefs(commonResult.parser.structs)
+	bp.typedefs = maps.Clone(commonResult.parser.typedefs)
+	bp.enums = maps.Clone(commonResult.parser.enums)
 	bodyAST, err := bp.Parse()
 	if err != nil {
 		return true, err
 	}
 	t3 := time.Now()
-	children := make([]*ASTNode, 0, len(commonAST.Children)+len(bodyAST.Children)+3)
-	children = append(children, commonAST.Children...)
+	children := make([]*ASTNode, 0, len(commonResult.ast.Children)+len(bodyAST.Children)+3)
+	children = append(children, commonResult.ast.Children...)
 	children = append(children, bodyAST.Children...)
 	for _, name := range []string{"stderr", "stdout", "stdin"} {
 		children = append(children, &ASTNode{Type: NodeVarDecl, VarName: name, DataType: "extern FILE*", ASTVarMeta: &ASTVarMeta{IsGlobal: true}})
@@ -415,7 +427,7 @@ func (cp *CompilerPipeline) tryPrecompiledHeader() (bool, error) {
 	cp.ast = &ASTNode{Type: NodeProgram, Children: children}
 	cp.parser, cp.preprocessor, cp.source = bp, pp, ""
 	if os.Getenv("SEA_HEADER_CACHE_DEBUG") != "" {
-		fmt.Fprintf(os.Stderr, "SEA_HEADER key/load=%v split=%v key=%v load=%v valid=%v decode/parse=%v bodyPP=%v bodyParse=%v total=%v\n", t1.Sub(t0), splitAt.Sub(t0), keyAt.Sub(splitAt), loadAt.Sub(keyAt), validAt.Sub(loadAt), t2.Sub(t1), t3.Sub(t2), time.Since(t3), time.Since(t0))
+		fmt.Fprintf(os.Stderr, "SEA_HEADER key/load=%v split=%v key=%v load=%v valid=%v headerParse=%v bodyPP=%v bodyParse=%v total=%v\n", t1.Sub(t0), splitAt.Sub(t0), keyAt.Sub(splitAt), loadAt.Sub(keyAt), validAt.Sub(loadAt), commonAt.Sub(commonParseStart), bodyTokensAt.Sub(commonParseStart), t3.Sub(commonAt), time.Since(t0))
 	}
 	return true, nil
 }

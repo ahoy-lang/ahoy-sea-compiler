@@ -1,9 +1,58 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 )
+
+func BenchmarkHeaderFrontEnd(b *testing.B) {
+	entries, err := os.ReadDir("header-cache")
+	if err != nil || len(entries) == 0 {
+		b.Skip("no header cache")
+	}
+	var data *headerCacheData
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".gob") {
+			data, _ = loadHeaderCache(filepath.Join("header-cache", entry.Name()))
+			break
+		}
+	}
+	if data == nil {
+		b.Skip("invalid header cache")
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(data.CommonPP))
+	if err != nil {
+		b.Fatal(err)
+	}
+	pp, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil {
+		b.Fatal(err)
+	}
+	src := unsafe.String(unsafe.SliceData(pp), len(pp))
+	b.Run("lex", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = NewLexer(src).AllTokens()
+		}
+	})
+	tokens := NewLexer(src).AllTokens()
+	b.Run("parse", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			p := NewParserFromTokens(tokens)
+			if _, err := p.Parse(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
 
 func TestSplitHeaderCacheSourceLayouts(t *testing.T) {
 	body := strings.Repeat("int generated_function(void) { return 1; }\n", 60000)

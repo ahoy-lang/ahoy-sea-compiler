@@ -1,9 +1,25 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
+
+func BenchmarkLargestConditionalGap(b *testing.B) {
+	source, err := os.ReadFile("../bell/output/bell_unity.c")
+	if err != nil {
+		b.Skip(err)
+	}
+	src := string(source)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, ok := largestConditionalGap(src, 0); !ok {
+			b.Fatal("no conditional gap")
+		}
+	}
+}
 
 func TestProcessFastMatchesSerial(t *testing.T) {
 	var b strings.Builder

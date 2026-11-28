@@ -2,30 +2,43 @@
 
 ## Current result (2026-11-28)
 
-Sea is substantially faster than its original ~1.1s cold compile, but it is
-**not yet faster than TCC** on the current Bell editor unity file.
+Sea now beats the Ahoy-reported TCC C-compile time on the current Bell editor
+unity file when the installed Bell PCH is used.
 
 Matched benchmark on the exact 11.5MB `bell/output/bell_unity.c` produced by
 `./run.sh shot editor -sea`:
 
-| Path | Wall mean | Compiler-reported time |
+| Path | Wall time | Compiler-reported time |
 |---|---:|---:|
 | TCC direct compile + link | **244.2ms** | — |
-| Sea, installed Bell PCH | **387.7ms** | **366.5ms** |
-| Sea, all compiler caches empty | ~460–480ms | ~410–430ms |
+| Sea direct, installed Bell PCH | ~340–350ms | **285.6–288.9ms** |
+| Sea via `run.sh`, installed Bell PCH | ~2.6s end-to-end | **323.1ms** |
+| Sea, all compiler caches empty | ~470–480ms | ~421–426ms |
 
-The Ahoy wrapper reports ~319ms for its TCC C compile. Sea's installed-PCH
-compiler time is therefore still ~47ms above that reference, and process wall
-time remains ~143ms above direct TCC.
+The Ahoy wrapper reports ~319ms for its TCC C compile. Sea's direct PCH compile
+is therefore ~30ms faster on the compiler timer. Direct process wall time is
+still slower than TCC because Sea uses a multi-core Go pipeline with a much
+larger AST/working set. The wrapper's first regenerated-file run can also pay
+extra split/CPU-warmup overhead; unchanged regeneration now preserves the
+source mtime so subsequent runs hit the layout index immediately.
 
-An older/top-level unity layout reached ~318ms compiler time with the PCH. The
-current generator keeps the large body inside nested conditionals, so Sea uses
-the conservative serial-body fallback and lands at ~367ms instead.
+A completely empty cache still does not beat TCC. The fast result is a cold
+**program-body** compile with the shared header PCH installed; no function,
+body, object, or executable cache is used.
 
 ## Retained optimizations
 
-- Parallel preprocessing/lexing of the largest safe state-free region, with
-  serial directive prefixes/tails and byte/token-equivalence tests.
+- Conditional-depth-aware parallel preprocessing/lexing. The selector keeps
+  balanced inner `#if` blocks inside a large region and splits only at macro
+  changes or conditionals crossing the chosen depth.
+- Serial prefix/tail segments carry the exact conditional snapshot; parallel
+  chunks inherit it. Active/inactive branches and nested conditionals are
+  covered by byte/token-equivalence and race tests.
+- Cached-header AST parsing overlaps body preprocessing/tokenization.
+- Single-pass linking skips the redundant 17MB common-stdio object re-read.
+- Source input and cached preprocessed headers use zero-copy string views.
+- `bell-sea` preserves the unity file's mtime when regeneration is byte
+  identical, avoiding a needless layout-index miss.
 - Content-keyed preprocessed-header cache plus a tiny source-layout index.
   The index stores only a split offset and header-cache key, never program code.
 - Existing PCHs are reused; cache-cold compiles do **not** pay to build one.
@@ -49,8 +62,9 @@ the conservative serial-body fallback and lands at ~367ms instead.
   `sync.Map` type caches, Bloom filters, fused clean/join, recursive header
   parallelism, ELF buffer streaming, reachability pruning, PGO, per-function
   buffer hints, and the fused parse/codegen prototype.
-- A stateful nested-conditional preprocessing pipeline passed race tests but
-  was slower than the conservative serial fallback on Bell.
+- The first stateful pipeline cut at every directive and was slower than the
+  serial fallback. The retained conditional-depth selector is a different,
+  measured design.
 
 ## Validation
 
@@ -65,9 +79,9 @@ the conservative serial-body fallback and lands at ~367ms instead.
 
 ## Remaining work
 
-The current-layout gap is concentrated in the serial nested-conditional body
-front end, header parsing, and direct codegen. Another ~47ms is needed just to
-match the Ahoy-reported TCC compiler time, and more is needed to match direct
-TCC process wall time. The next useful step is a faster conditional-aware body
-pipeline or a compact cached header-token representation; the first stateful
-pipeline prototype did not pay for its complexity.
+The installed-PCH compiler-time target is met. Direct TCC process wall time and
+the completely empty-cache path remain slower. The remaining strict-cold cost
+is dominated by preprocessing the shared headers and the full AST/codegen
+pipeline; closing that gap requires either shipped/embedded PCH data in the
+compiler distribution or a more compact front end, not incremental-cache
+tuning.

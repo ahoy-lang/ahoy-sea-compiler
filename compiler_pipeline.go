@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 // Cached debug-trace flags. os.Getenv takes a process-wide RWMutex on every
@@ -906,7 +907,13 @@ func (cp *CompilerPipeline) ldDirect(objFile, outputBinary string) bool {
 	// extern (UND), but guard anyway so a hand-written TU that defines
 	// them still links correctly.
 	ldBin := ""
-	commonStdio := ObjHasCommonStdio(objFile)
+	commonStdio := false
+	// The common-stdio guard protects the separate fastasm path. Single-pass
+	// emits its own ELF object and does not produce SHN_COMMON stream symbols;
+	// re-reading/parsing the ~17MB object here only delays lld.
+	if !cp.options.SinglePass {
+		commonStdio = ObjHasCommonStdio(objFile)
+	}
 	// SEA_LD overrides for experiments; lld is ~20ms faster than gold on
 	// the bell editor link. lld's default library search omits the distro
 	// multiarch dirs, so the generic -L flags below are added for it.
@@ -1460,14 +1467,17 @@ func runCompiler() {
 	options.NoPreprocess = noPreprocess
 
 	// Read source file
-	source, err := os.ReadFile(sourceFile)
+	sourceBytes, err := os.ReadFile(sourceFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading file: %v\n", err)
 		os.Exit(1)
 	}
+	// os.ReadFile's buffer is never mutated; keep it alive through the
+	// compiler's source string instead of copying the whole unity file.
+	source := unsafe.String(unsafe.SliceData(sourceBytes), len(sourceBytes))
 
 	// Create compiler
-	compiler := NewCompilerPipeline(string(source), options)
+	compiler := NewCompilerPipeline(source, options)
 	compiler.sourceFile = sourceFile
 	compiler.outputFile = outputFile
 

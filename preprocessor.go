@@ -13,6 +13,11 @@ import (
 )
 
 // Preprocessor handles C preprocessor directives
+type ppCondState struct {
+	active bool
+	taken  bool
+}
+
 type Preprocessor struct {
 	defines    map[string]string
 	funcMacros map[string]*FunctionMacro // Function-like macros
@@ -31,6 +36,9 @@ type Preprocessor struct {
 	typedefMap       map[string]*StructDef         // External typedefs from headers
 	structMap        map[string]*StructDef         // External structs from headers
 	functionSigs     map[string]*FunctionSignature // Function signatures from headers
+	// condStack is the conditional snapshot carried between serial segments
+	// by processSegment. Ordinary Process calls keep their stack local.
+	condStack []ppCondState
 }
 
 type FunctionMacro struct {
@@ -853,6 +861,7 @@ func (p *Preprocessor) cloneReadOnly() *Preprocessor {
 		defines: p.defines, funcMacros: p.funcMacros, macroSet: p.macroSet,
 		includePaths: p.includePaths, processed: p.processed, dirStack: p.dirStack,
 		typedefMap: p.typedefMap, structMap: p.structMap, functionSigs: p.functionSigs,
+		condStack:        append([]ppCondState(nil), p.condStack...),
 		noParallelMacros: true,
 	}
 }
@@ -884,13 +893,10 @@ func parallelPPBounds(source string, workers int) [][2]int {
 		case "endif":
 			depth--
 		}
-		if pos >= next && depth == 0 {
+		if pos >= next && depth == 0 && len(bounds) < workers-1 {
 			bounds = append(bounds, [2]int{start, pos})
 			start = pos
 			next += target
-			if len(bounds) == workers-1 {
-				break
-			}
 		}
 	}
 	if depth != 0 || start >= len(source) {
@@ -1012,39 +1018,185 @@ func largestStateFreeGap(source string) (start, end int, ok bool) {
 	return start, end, best > 256<<10
 }
 
-// fastParts identifies a serial state-changing prefix, a parallel-safe middle,
-// and an optional serial tail shared by the string and token pipelines.
-func (p *Preprocessor) fastParts(source string) (prefix, middle, tail string, bounds [][2]int, ok bool) {
-	const minParallel = 1 << 20
-	if len(source) < minParallel || runtime.GOMAXPROCS(0) < 2 || os.Getenv("SEA_PP_PARALLEL") == "0" {
-		return "", "", "", nil, false
+func conditionalRegionSplittable(source string) bool {
+	if len(source) < 512<<10 {
+		return false
 	}
-	start, end, ok := largestStateFreeGap(source)
+	depth := 0
+	splittable := false
+	for pos := 0; pos < len(source); {
+		end := strings.IndexByte(source[pos:], '\n')
+		if end < 0 {
+			end = len(source) - pos
+		}
+		line := source[pos : pos+end]
+		pos += end
+		if pos < len(source) && source[pos] == '\n' {
+			pos++
+		}
+		switch ppDirective(line) {
+		case "if", "ifdef", "ifndef":
+			depth++
+		case "endif":
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+		if depth == 0 && pos >= 256<<10 && pos <= len(source)-(256<<10) {
+			splittable = true
+		}
+	}
+	return depth == 0 && splittable
+}
+
+// largestConditionalGap finds a large region at one conditional depth. Inner
+// balanced #if blocks remain inside the region; macro-state changes and
+// conditionals that enter/leave the chosen depth are hard boundaries.
+func largestConditionalGap(source string, baseDepth int) (start, end int, ok bool) {
+	if baseDepth < 0 || baseDepth > 64 {
+		return 0, 0, false
+	}
+	const maxLevels = 65
+	var open [maxLevels]bool
+	var regionStart [maxLevels]int
+	for level := 0; level <= baseDepth; level++ {
+		open[level] = true
+	}
+	best := 256 << 10
+	consider := func(a, b int) {
+		if b-a <= best {
+			return
+		}
+		gap := source[a:b]
+		if !conditionalRegionSplittable(gap) {
+			return
+		}
+		start, end, best = a, b, b-a
+	}
+	depth, maxDepth := baseDepth, baseDepth
+	lineStart := 0
+	for i := 0; i < len(source); i++ {
+		if source[i] != '#' {
+			if source[i] == '\n' {
+				lineStart = i + 1
+			}
+			continue
+		}
+		valid := true
+		for j := lineStart; j < i; j++ {
+			if source[j] != ' ' && source[j] != '\t' && source[j] != '\r' {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		lineEnd := i
+		for lineEnd < len(source) && source[lineEnd] != '\n' {
+			lineEnd++
+		}
+		pos := lineEnd
+		if pos < len(source) {
+			pos++
+		}
+		directiveLineStart := lineStart
+		dir := ppDirective(source[i:lineEnd])
+		i = lineEnd
+		lineStart = pos
+		if dir == "" || dir == "line" || dir == "pragma" {
+			continue
+		}
+		before := depth
+		stateChange := false
+		switch dir {
+		case "if", "ifdef", "ifndef":
+			depth++
+		case "endif":
+			depth--
+			if depth < 0 {
+				return 0, 0, false
+			}
+		case "define", "undef", "include":
+			stateChange = true
+		}
+		if depth > maxDepth {
+			maxDepth = depth
+		}
+		for level := 0; level <= maxDepth; level++ {
+			if stateChange {
+				if depth >= level {
+					if open[level] {
+						consider(regionStart[level], directiveLineStart)
+					}
+					open[level] = true
+					regionStart[level] = pos
+				}
+				continue
+			}
+			switch dir {
+			case "if", "ifdef", "ifndef":
+				if before < level && depth >= level {
+					open[level] = true
+					regionStart[level] = pos
+				}
+			case "endif":
+				if before >= level && depth < level {
+					if open[level] {
+						consider(regionStart[level], directiveLineStart)
+					}
+					open[level] = false
+				}
+			case "else", "elif":
+				if before == level {
+					if open[level] {
+						consider(regionStart[level], directiveLineStart)
+					}
+					open[level] = depth >= level
+					regionStart[level] = pos
+				}
+			}
+		}
+	}
+
+	for level := 0; level <= maxDepth; level++ {
+		if open[level] {
+			consider(regionStart[level], len(source))
+		}
+	}
+	return start, end, best > 256<<10
+}
+
+// processFast parallelizes the largest region at a stable conditional depth.
+// Serial prefix/tail segments evaluate directives and carry the conditional
+// snapshot; balanced inner #if blocks remain inside the parallel middle.
+func (p *Preprocessor) processFast(source string) (string, error) {
+	const minParallel = 1 << 20
+	if len(source) < minParallel || runtime.GOMAXPROCS(0) < 2 || os.Getenv("SEA_PP_PARALLEL") == "0" ||
+		strings.Contains(source, "__LINE__") || strings.Contains(source, "__FILE__") {
+		return p.processSegment(source)
+	}
+	start, end, ok := largestConditionalGap(source, len(p.condStack))
 	if !ok {
-		return "", "", "", nil, false
+		return p.processSegment(source)
 	}
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 24 {
 		workers = 24
 	}
-	bounds = parallelPPBounds(source[start:end], workers)
+	middle := source[start:end]
+	bounds := parallelPPBounds(middle, workers)
 	if len(bounds) < 2 {
-		return "", "", "", nil, false
+		return p.processSegment(source)
 	}
-	return source[:start], source[start:end], source[end:], bounds, true
-}
-
-// processFast parallelizes the largest state-free region in an Ahoy-generated
-// unity file. Prefix/tail directives run serially; middle chunks start from the
-// same finalized macro table and split only at balanced #if boundaries.
-func (p *Preprocessor) processFast(source string) (string, error) {
-	prefixSource, middle, tailSource, bounds, ok := p.fastParts(source)
-	if !ok {
-		return p.Process(source)
-	}
-	prefix, err := p.Process(prefixSource)
-	if err != nil {
-		return "", err
+	prefix := ""
+	if start > 0 {
+		var err error
+		prefix, err = p.processSegment(source[:start])
+		if err != nil {
+			return "", err
+		}
 	}
 	parts := make([]string, len(bounds))
 	errs := make([]error, len(bounds))
@@ -1053,7 +1205,7 @@ func (p *Preprocessor) processFast(source string) (string, error) {
 		wg.Add(1)
 		go func(i int, span [2]int) {
 			defer wg.Done()
-			parts[i], errs[i] = p.cloneReadOnly().Process(middle[span[0]:span[1]])
+			parts[i], errs[i] = p.cloneReadOnly().processSegment(middle[span[0]:span[1]])
 		}(i, span)
 	}
 	wg.Wait()
@@ -1062,25 +1214,39 @@ func (p *Preprocessor) processFast(source string) (string, error) {
 			return "", err
 		}
 	}
-	tail, err := p.processFast(tailSource)
-	if err != nil {
-		return "", err
+	tail := ""
+	if end < len(source) {
+		var err error
+		tail, err = p.processFast(source[end:])
+		if err != nil {
+			return "", err
+		}
 	}
-	// Process sees each chunk as a complete file, so strings.Split creates
-	// a final empty line at every internal newline boundary. The serial
-	// whole-file path has that empty line only once, at EOF.
 	var out strings.Builder
 	out.Grow(len(source))
-	if prefix != "" {
-		out.WriteString(strings.TrimSuffix(prefix, "\n"))
+	segments := make([]string, 0, len(parts)+2)
+	if strings.Trim(prefix, "\n") != "" {
+		segments = append(segments, prefix)
 	}
-	for i, part := range parts {
-		if (i < len(parts)-1 || tailSource != "") && strings.HasSuffix(part, "\n") {
-			part = strings.TrimSuffix(part, "\n")
+	for _, part := range parts {
+		if strings.Trim(part, "\n") != "" {
+			segments = append(segments, part)
 		}
-		out.WriteString(part)
 	}
-	out.WriteString(tail)
+	if strings.Trim(tail, "\n") != "" {
+		segments = append(segments, tail)
+	}
+	for i, segment := range segments {
+		if i < len(segments)-1 {
+			segment = strings.TrimSuffix(segment, "\n")
+			out.WriteString(segment)
+			if segment != "" && !strings.HasSuffix(segment, "\n") && !strings.HasPrefix(segments[i+1], "\n") {
+				out.WriteByte('\n')
+			}
+		} else {
+			out.WriteString(segment)
+		}
+	}
 	return out.String(), nil
 }
 
@@ -1088,21 +1254,46 @@ func (p *Preprocessor) processFast(source string) (string, error) {
 // middle chunk, avoiding a separate whole-TU lex pass. Chunk lexers stay
 // serial because the outer chunks already occupy the worker pool.
 func (p *Preprocessor) processFastTokens(source string) ([]Token, error) {
-	prefixSource, middle, tailSource, bounds, ok := p.fastParts(source)
-	if !ok {
-		pp, err := p.Process(source)
+	const minParallel = 1 << 20
+	if len(source) < minParallel || runtime.GOMAXPROCS(0) < 2 || os.Getenv("SEA_PP_PARALLEL") == "0" ||
+		strings.Contains(source, "__LINE__") || strings.Contains(source, "__FILE__") {
+		pp, err := p.processSegment(source)
 		if err != nil {
 			return nil, err
 		}
 		return NewLexer(pp).AllTokens(), nil
 	}
-	prefixPP, err := p.Process(prefixSource)
-	if err != nil {
-		return nil, err
+	start, end, ok := largestConditionalGap(source, len(p.condStack))
+	if !ok {
+		pp, err := p.processSegment(source)
+		if err != nil {
+			return nil, err
+		}
+		return NewLexer(pp).AllTokens(), nil
 	}
-	prefixTokens := NewLexer(prefixPP).AllTokens()
-	if n := len(prefixTokens); n > 0 && prefixTokens[n-1].Type == EOF {
-		prefixTokens = prefixTokens[:n-1]
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 24 {
+		workers = 24
+	}
+	middle := source[start:end]
+	bounds := parallelPPBounds(middle, workers)
+	if len(bounds) < 2 {
+		pp, err := p.processSegment(source)
+		if err != nil {
+			return nil, err
+		}
+		return NewLexer(pp).AllTokens(), nil
+	}
+	var prefixTokens []Token
+	if start > 0 {
+		prefixPP, err := p.processSegment(source[:start])
+		if err != nil {
+			return nil, err
+		}
+		prefixTokens = NewLexer(prefixPP).AllTokens()
+		if n := len(prefixTokens); n > 0 && prefixTokens[n-1].Type == EOF {
+			prefixTokens = prefixTokens[:n-1]
+		}
 	}
 	parts := make([][]Token, len(bounds))
 	errs := make([]error, len(bounds))
@@ -1111,7 +1302,7 @@ func (p *Preprocessor) processFastTokens(source string) ([]Token, error) {
 		wg.Add(1)
 		go func(i int, span [2]int) {
 			defer wg.Done()
-			pp, err := p.cloneReadOnly().Process(middle[span[0]:span[1]])
+			pp, err := p.cloneReadOnly().processSegment(middle[span[0]:span[1]])
 			if err != nil {
 				errs[i] = err
 				return
@@ -1130,8 +1321,9 @@ func (p *Preprocessor) processFastTokens(source string) ([]Token, error) {
 		}
 	}
 	var tailTokens []Token
-	if tailSource != "" {
-		tailTokens, err = p.processFastTokens(tailSource)
+	if end < len(source) {
+		var err error
+		tailTokens, err = p.processFastTokens(source[end:])
 		if err != nil {
 			return nil, err
 		}
@@ -1164,6 +1356,15 @@ func (p *Preprocessor) processFastTokens(source string) ([]Token, error) {
 }
 
 func (p *Preprocessor) Process(source string) (string, error) {
+	return p.process(source, false)
+}
+
+// processSegment carries conditional state across serial prefix/tail segments.
+func (p *Preprocessor) processSegment(source string) (string, error) {
+	return p.process(source, true)
+}
+
+func (p *Preprocessor) process(source string, persistCond bool) (string, error) {
 	// RAM guard: refuse pathological inputs up front instead of growing
 	// toward 40GB. Real TUs: bell.c is 138KB source -> 3.6MB
 	// preprocessed; gridstone unity is ~7MB. 32MB source / 64MB output
@@ -1173,7 +1374,10 @@ func (p *Preprocessor) Process(source string) (string, error) {
 	if len(source) > maxPPSource {
 		return "", fmt.Errorf("preprocessor input too large (%d bytes, limit %d): possible include loop", len(source), maxPPSource)
 	}
-	if os.Getenv("SEA_PP_NOFAST") == "" {
+	if persistCond && len(p.condStack) > 0 && !p.condStack[len(p.condStack)-1].active {
+		// Fall through: a serial tail may contain #endif/#else even though
+		// the current branch is inactive.
+	} else if os.Getenv("SEA_PP_NOFAST") == "" {
 		if out, ok := p.fastProcess(source, maxPPOutput); ok {
 			return out, nil
 		}
@@ -1186,12 +1390,12 @@ func (p *Preprocessor) Process(source string) (string, error) {
 		result.Grow(len(source))
 	}
 
-	// Stack for conditional compilation
-	type condState struct {
-		active bool // Whether this block is active
-		taken  bool // Whether any branch was taken
+	// Stack for conditional compilation. Segmented processing restores the
+	// outer snapshot; ordinary Process/include calls start at top level.
+	condStack := []ppCondState{{active: true, taken: false}}
+	if persistCond {
+		condStack = append(condStack, p.condStack...)
 	}
-	condStack := []condState{{active: true, taken: false}}
 
 	// Macro expansion is read-only with respect to preprocessor state;
 	// directives are the only writers. Collect active non-directive lines
@@ -1418,7 +1622,7 @@ func (p *Preprocessor) Process(source string) (string, error) {
 
 				name := directive[1]
 				active := condStack[len(condStack)-1].active && p.isDefinedFast(name)
-				condStack = append(condStack, condState{active: active, taken: active})
+				condStack = append(condStack, ppCondState{active: active, taken: active})
 
 			case "#ifndef":
 				if len(directive) < 2 {
@@ -1428,7 +1632,7 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				name := directive[1]
 				active := condStack[len(condStack)-1].active && !p.isDefinedFast(name)
 				seaPPTrace("ifndef@%d %s defined=%v -> active=%v", i+1, name, p.isDefinedFast(name), active)
-				condStack = append(condStack, condState{active: active, taken: active})
+				condStack = append(condStack, ppCondState{active: active, taken: active})
 
 			case "#else":
 				if len(condStack) <= 1 {
@@ -1452,7 +1656,7 @@ func (p *Preprocessor) Process(source string) (string, error) {
 				restOfLine := strings.TrimSpace(line[strings.Index(line, "#if")+3:])
 				condition := p.evaluateIfCondition(restOfLine)
 				active := condStack[len(condStack)-1].active && condition
-				condStack = append(condStack, condState{active: active, taken: active})
+				condStack = append(condStack, ppCondState{active: active, taken: active})
 
 			case "#elif":
 				if len(condStack) <= 1 {
@@ -1508,6 +1712,9 @@ func (p *Preprocessor) Process(source string) (string, error) {
 		return "", fmt.Errorf("preprocessed output exceeded %d bytes: possible include/macro loop", maxPPOutput)
 	}
 
+	if persistCond {
+		p.condStack = append(p.condStack[:0], condStack[1:]...)
+	}
 	return result.String(), nil
 }
 
@@ -1974,11 +2181,7 @@ func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
 	lines := joinLogicalLinesSlice(splitCleanedLines(source))
 	var result strings.Builder
 
-	type condState struct {
-		active bool
-		taken  bool
-	}
-	condStack := []condState{{active: true, taken: false}}
+	condStack := []ppCondState{{active: true, taken: false}}
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -2041,7 +2244,7 @@ func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
 
 				name := directive[1]
 				active := condStack[len(condStack)-1].active && p.isDefinedFast(name)
-				condStack = append(condStack, condState{active: active, taken: active})
+				condStack = append(condStack, ppCondState{active: active, taken: active})
 
 			case "#ifndef":
 				if len(directive) < 2 {
@@ -2050,7 +2253,7 @@ func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
 
 				name := directive[1]
 				active := condStack[len(condStack)-1].active && !p.isDefinedFast(name)
-				condStack = append(condStack, condState{active: active, taken: active})
+				condStack = append(condStack, ppCondState{active: active, taken: active})
 
 			case "#else":
 				if len(condStack) <= 1 {

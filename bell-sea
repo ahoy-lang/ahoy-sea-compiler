@@ -99,8 +99,36 @@ if [ -n "${oname:-}" ]; then
 fi
 unity_c="output/${base}_unity.c"
 manifest_json="output/${base}_sea_manifest.json"
-"$real_bin" "${passthrough[@]}" \
-    -emit-c -emit-c-out "$unity_c" -emit-manifest "$manifest_json"
+# Preserve the source-layout index when ahoy-bin regenerates byte-identical C.
+# The index is keyed by file identity; rewriting unchanged 11MB output would
+# otherwise force a full split scan on every wrapper invocation.
+unity_prev=""
+if [ -f "$unity_c" ]; then
+    if unity_prev="$(mktemp "output/.${base}_unity.prev.XXXXXX" 2>/dev/null)"; then
+        if ! cp --reflink=auto -p "$unity_c" "$unity_prev" 2>/dev/null; then
+            rm -f "$unity_prev"
+            unity_prev=""
+        fi
+    else
+        unity_prev=""
+    fi
+fi
+if ! "$real_bin" "${passthrough[@]}" \
+    -emit-c -emit-c-out "$unity_c" -emit-manifest "$manifest_json"; then
+    rm -f "$unity_prev"
+    exit 1
+fi
+if [ -n "$unity_prev" ]; then
+    if cmp -s "$unity_prev" "$unity_c"; then
+        touch -r "$unity_prev" "$unity_c"
+        if [ -n "${SEA_HEADER_CACHE_DEBUG:-}" ]; then
+            echo "bell-sea: preserved unchanged unity mtime" >&2
+        fi
+    elif [ -n "${SEA_HEADER_CACHE_DEBUG:-}" ]; then
+        echo "bell-sea: regenerated unity changed" >&2
+    fi
+    rm -f "$unity_prev"
+fi
 
 if [ ! -s "$unity_c" ]; then
     echo "bell-sea: expected generated unity C at $unity_c" >&2
