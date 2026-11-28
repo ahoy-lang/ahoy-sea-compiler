@@ -458,6 +458,9 @@ func (f *funcState) memAddrOfIdent(name string, n *ASTNode) Addr {
 			// symbol, not an rbp-relative frame slot.
 			return Addr{Sym: lv.Sym, RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: sz}
 		}
+		if lv.sretAlias {
+			return Addr{RegBase: REG_RBX, Disp: 0, Index: -1, Scale: 1, Size: sz}
+		}
 		return Addr{RegBase: REG_RBP, Disp: lv.Offset, Index: -1, Scale: 1, Size: sz}
 	}
 	for i := range f.params {

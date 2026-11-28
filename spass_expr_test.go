@@ -109,6 +109,23 @@ int main() {
 }`, 0)
 }
 
+func TestSpassExprSretReturnAlias(t *testing.T) {
+	exE2E(t, "sret-return-alias", `
+struct Big { long a, b, c, d; };
+static float half(float x) { return x * 0.5f; }
+static struct Big make(long x) {
+    struct Big r = {0};
+    if (x < 0) return r;
+    r.a = x; r.b = x + 1; r.c = x + 2; r.d = x + 3;
+    if (half((float)x) < 0.0f) r.a = -1;
+    return r;
+}
+int main() {
+    struct Big b = make(7);
+    return b.a == 7 && b.b == 8 && b.c == 9 && b.d == 10 ? 0 : 1;
+}`, 0)
+}
+
 func TestSpassExprArithWidths(t *testing.T) {
 	exE2E(t, "arith-widths", `
 int main() {

@@ -326,6 +326,9 @@ type LocalVar struct {
 	// the first use computes once and later uses are a bool check.
 	arrayKnown bool
 	isArray    bool
+	// sretAlias marks the unique top-level local constructed directly in the
+	// caller's hidden return buffer.
+	sretAlias bool
 	// homedByAddr is set when a large-struct param was received by
 	// pointer and copied to its home in the prologue's alloc pass; the
 	// home pass must skip re-homing it (but still advance its register
@@ -466,6 +469,8 @@ type funcState struct {
 
 	// Prologue/epilogue bookkeeping.
 	sretHome      int    // frame slot holding the hidden sret pointer
+	sretAliasName string // unique top-level local built in the sret buffer
+	savedArea     int    // callee-saved bytes pushed below RBP
 	retLabel      string // all `return`s jump here
 	framePatchPos uint64 // text offset of the second sub-rsp imm32 to patch
 	paramReserve  int    // bytes reserved by the first sub (param area)
@@ -570,7 +575,12 @@ func (f *funcState) allocSlot(size int) int {
 
 // declare adds a local; callers provide the already-resolved CType.
 func (f *funcState) declare(name string, ty CType) *LocalVar {
-	lv := &LocalVar{Name: name, Type: ty, Offset: f.allocSlot(ty.Size)}
+	var lv *LocalVar
+	if f.sret && name == f.sretAliasName {
+		lv = &LocalVar{Name: name, Type: ty, sretAlias: true}
+	} else {
+		lv = &LocalVar{Name: name, Type: ty, Offset: f.allocSlot(ty.Size)}
+	}
 	f.locals[name] = lv
 	return lv
 }
@@ -1176,6 +1186,13 @@ func (f *funcState) emitPrologue() {
 	f.encLabel(f.name)
 	f.encPush(REG_RBP)
 	f.encMovRegReg(REG_RBP, REG_RSP, 8)
+	f.savedArea = 0
+	if f.sretAliasName != "" {
+		f.encPush(REG_RBX)
+		f.encMovRegReg(REG_RBX, REG_RDI, 8)
+		f.encSubRsp(8) // alignment padding after the callee-saved push
+		f.savedArea = 16
+	}
 	// Incoming argument registers stay live until their homes are
 	// written below; reserve them so struct-copy scratch picks (and any
 	// other prologue scratch use) can never clobber a not-yet-homed
@@ -1183,7 +1200,7 @@ func (f *funcState) emitPrologue() {
 	releaseArgs := f.reserveScratch(REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9)
 	defer releaseArgs()
 	// Reserve the pushed area so frame homes never overlap it.
-	f.frame += spSavedArea
+	f.frame += f.savedArea
 	argIdx, xmmIdx, stackOff := 0, 0, 16
 	if f.sret {
 		// Hidden return-buffer pointer arrives in RDI.
@@ -1219,7 +1236,7 @@ func (f *funcState) emitPrologue() {
 	// (red-zone violation for big structs; engine_open crashed here).
 	// Both subs are multiples of 16. After the RBP push RSP is 16-aligned,
 	// which is the SysV requirement at each call site.
-	paramBytes := f.frame - spSavedArea
+	paramBytes := f.frame - f.savedArea
 	paramReserve := (paramBytes + 15) &^ 15
 	if paramReserve > 0 {
 		f.encSubRsp(paramReserve)
@@ -1312,10 +1329,21 @@ func (f *funcState) emitEpilogue() {
 	// Struct return: value already in sret buffer (stores wrote there via
 	// the hidden pointer); rax gets the buffer address (SysV).
 	if f.sret {
-		f.encLeaRegMem(REG_RAX, Addr{RegBase: REG_RBP, Disp: f.sretHome, Index: -1, Scale: 1, Size: 8})
-		f.encMovRegMem(REG_RAX, Addr{RegBase: REG_RAX, Disp: 0, Index: -1, Scale: 1, Size: 8}, CType{Name: "ptr", Size: 8})
+		if f.sretAliasName != "" {
+			f.encMovRegReg(REG_RAX, REG_RBX, 8)
+		} else {
+			f.encLeaRegMem(REG_RAX, Addr{RegBase: REG_RBP, Disp: f.sretHome, Index: -1, Scale: 1, Size: 8})
+			f.encMovRegMem(REG_RAX, Addr{RegBase: REG_RAX, Disp: 0, Index: -1, Scale: 1, Size: 8}, CType{Name: "ptr", Size: 8})
+		}
 	}
-	f.encLeaRegMem(REG_RSP, Addr{RegBase: REG_RBP, Disp: -spSavedArea, Index: -1, Scale: 1, Size: 8})
+	restoreArea := 0
+	if f.sretAliasName != "" {
+		restoreArea = 8
+	}
+	f.encLeaRegMem(REG_RSP, Addr{RegBase: REG_RBP, Disp: -restoreArea, Index: -1, Scale: 1, Size: 8})
+	if restoreArea != 0 {
+		f.encPop(REG_RBX)
+	}
 	f.encPop(REG_RBP)
 	f.encRet()
 }
@@ -1819,6 +1847,58 @@ func intConst(imm string) bool {
 // Function driver (core infra; statement bodies via genStmt in spass_stmt.go)
 // ---------------------------------------------------------------------------
 
+// spSretAliasName finds the unique top-level struct local returned by every
+// return path. Such a local can be constructed directly in the caller's hidden
+// return buffer instead of copied there at each return.
+func spSretAliasName(fn *ASTNode) string {
+	candidate := ""
+	valid := true
+	var walk func(*ASTNode)
+	walk = func(n *ASTNode) {
+		if n == nil || !valid {
+			return
+		}
+		if n.Type == NodeReturn {
+			if len(n.Children) != 1 || n.Children[0].Type != NodeIdentifier {
+				valid = false
+				return
+			}
+			name := n.Children[0].VarName
+			if candidate == "" {
+				candidate = name
+			} else if candidate != name {
+				valid = false
+			}
+			return
+		}
+		for _, c := range n.Children {
+			walk(c)
+		}
+	}
+	walk(fn)
+	if !valid || candidate == "" {
+		return ""
+	}
+	declared := false
+	for _, st := range fn.Children {
+		if st != nil && st.Type == NodeBlock {
+			for _, decl := range st.Children {
+				if decl != nil && decl.Type == NodeVarDecl && decl.VarName == candidate {
+					declared = true
+					break
+				}
+			}
+		}
+		if declared {
+			break
+		}
+	}
+	if !declared {
+		return ""
+	}
+	return candidate
+}
+
 // genFunction compiles one function: prologue, body, epilogue, fixups.
 func (f *funcState) genFunction(fn *ASTNode) (err error) {
 	defer func() {
@@ -1843,6 +1923,9 @@ func (f *funcState) genFunction(fn *ASTNode) (err error) {
 	}
 	f.retTy = retTy
 	f.sret = isLargeStructSp(retTy)
+	if f.sret {
+		f.sretAliasName = spSretAliasName(fn)
+	}
 	// Parameters: fn.Params names + fn.ParamTypes spellings.
 	if len(fn.Params) != len(fn.ParamTypes) {
 		return fmt.Errorf("param/paramtype count mismatch")
@@ -2242,6 +2325,7 @@ func (f *funcState) truthy(v SVal) SVal {
 // logical &&/|| result through an integer temp. Each operand is evaluated once
 // and short-circuit semantics are preserved.
 func (f *funcState) branchOnExpr(n *ASTNode, wantTrue bool, label string) {
+	f.exEnsureParams()
 	if n != nil && n.Type == NodeBinaryOp && exIsCompareOp(n.Operator) && len(n.Children) == 2 {
 		if f.branchOnCompareExpr(n, wantTrue, label) {
 			return

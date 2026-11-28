@@ -142,6 +142,9 @@ func (f *funcState) exIdentifier(n *ASTNode) SVal {
 		base := Addr{Index: -1, Scale: 1}
 		if lv.Global {
 			base.Sym = lv.Sym
+		} else if lv.sretAlias {
+			base.RegBase = REG_RBX
+			base.Disp = 0
 		} else {
 			base.RegBase = REG_RBP
 			base.Disp = lv.Offset

@@ -253,12 +253,12 @@ func (f *funcState) spStmtVarDecl(n *ASTNode) error {
 		f.spillAll()
 		return nil
 	}
-	lv := f.declare(n.VarName, ty)
+	f.declare(n.VarName, ty)
 	if len(n.Children) > 0 {
 		init := n.Children[0]
 		v := f.genRVal(init)
 		v = f.spStmtMaybeConvert(v, ty)
-		dst := Addr{RegBase: REG_RBP, Disp: lv.Offset, Index: -1, Scale: 1, Size: ty.Size}
+		dst := f.memAddrOfIdent(n.VarName, n)
 		f.spStmtStore(dst, v, ty)
 	}
 	f.spillAll()
@@ -708,7 +708,9 @@ func (f *funcState) spStmtReturn(n *ASTNode) error {
 		if v.Kind != KMem {
 			return unsupported("large struct return value", n)
 		}
-		f.spStmtCopySret(v.Mem, f.retTy.Size)
+		if v.Mem.RegBase != REG_RBX || v.Mem.Disp != 0 {
+			f.spStmtCopySret(v.Mem, f.retTy.Size)
+		}
 	case f.retTy.IsVoid:
 		// `return <void-expr>;`: already evaluated, nothing to move.
 	case f.retTy.IsFloat:
