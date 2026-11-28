@@ -986,7 +986,28 @@ func (f *funcState) exBaseIsArray(n *ASTNode) bool {
 // ---------------------------------------------------------------------------
 
 // exSpill stores a register-held value to a temp slot (no-op otherwise).
+// Register-addressed memory values also need stabilization: evaluating an
+// assignment's destination can reuse/clobber their base register before the
+// value is consumed (scene_compact's Node move was copying from the AhoyArray
+// object instead of the source Node).
 func (f *funcState) exSpill(v SVal) SVal {
+	if v.Kind == KMem {
+		if len(addrRegs(v.Mem)) == 0 {
+			return v
+		}
+		size := v.Type.Size
+		if size <= 0 {
+			size = 8
+		}
+		slot := f.tempSlot(size)
+		slot.Size = size
+		if exIsStructTy(v.Type, f.sp) || size > 8 {
+			f.spStmtCopy(slot, v.Mem, size)
+		} else {
+			f.store(slot, v)
+		}
+		return SVal{Kind: KMem, Type: v.Type, Mem: slot}
+	}
 	if v.Kind != KReg && v.Kind != KXMM {
 		return v
 	}

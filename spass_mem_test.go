@@ -782,6 +782,19 @@ int main() {
 }`, 82) // (217 + 121) % 256
 }
 
+func TestSpassMemE2E_StructAssignStabilizesSource(t *testing.T) {
+	memE2E(t, "struct-assign-source", `
+struct S { long a, b, c, d; };
+long idx(void) { return 1; }
+void set(struct S *dst, struct S *src) { dst[idx()] = *src; }
+int main() {
+    struct S a[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+    struct S b = {1, 2, 3, 4};
+    set(a, &b);
+    return a[1].a == 1 && a[1].d == 4 ? 0 : 1;
+}`, 0)
+}
+
 func TestSpassMemE2E_ArrayCompoundLiterals(t *testing.T) {
 	memE2E(t, "array-compound-sized", `
 int sum(const int *p, int n) {
