@@ -238,9 +238,8 @@ func NewPreprocessor() *Preprocessor {
 	// Standard predefined macros (C17 hosted-ish): headers key bool,
 	// stdint and feature paths off these. Deliberately NOT defining
 	// __GNUC__/__clang__ (their branches need GNU extensions we lack).
-	// Ahoy's generated C uses this to select pthread-key-backed storage for
-	// thread-local arenas when sea has no ELF TLS support yet.
-	p.defines["__SEA__"] = "1"
+	// Bell's generated header uses native _Thread_local for arena globals;
+	// the Sea compiler now emits local-exec TLS for them.
 	// glibc <unistd.h> sysconf names (header skipped). x86-64 Linux values.
 	p.defines["_SC_NPROCESSORS_ONLN"] = "84"
 	p.defines["_SC_NPROCESSORS_CONF"] = "83"

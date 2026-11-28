@@ -41,6 +41,7 @@ type ObjSymbol struct {
 	Global  bool
 	Local   bool
 	Size    uint64
+	TLS     bool
 }
 
 // ObjReloc describes one relocation entry.
@@ -59,6 +60,8 @@ type ObjectFile struct {
 	Rodata  []byte
 	Data    []byte
 	BSS     uint64
+	TData   []byte
+	TBSS    uint64
 	Symbols []ObjSymbol
 	Relocs  []ObjReloc
 }

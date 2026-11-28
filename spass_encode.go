@@ -81,6 +81,9 @@ func rexByte(w, r, x, b bool) []byte {
 // used and a merge-time fixup is recorded (symKey identifies the target).
 func (f *funcState) encRM(forceRex bool, legacy byte, opcodes []byte, w bool, reg int, a Addr, symKey string) {
 	regOp, rExt := regField(reg)
+	if a.TLS && a.Sym != "" {
+		f.text = append(f.text, 0x64) // FS segment prefix for local-exec TLS
+	}
 	if legacy != 0 {
 		f.text = append(f.text, legacy)
 	}
@@ -102,11 +105,25 @@ func (f *funcState) encRM(forceRex bool, legacy byte, opcodes []byte, w bool, re
 	if a.Sym != "" {
 		f.text = append(f.text, rb...)
 		f.text = append(f.text, opcodes...)
-		// ModRM: mod=00 reg=regOp r/m=101.
-		f.text = append(f.text, (regOp<<3)|0x05)
+		if a.TLS {
+			// mod=00 r/m=100 with SIB base=101 selects FS:disp32;
+			// r/m=101 would be RIP-relative and the FS base would be added
+			// to RIP, producing an invalid address.
+			f.text = append(f.text, (regOp<<3)|0x04, 0x25)
+		} else {
+			// ModRM: mod=00 reg=regOp r/m=101 (RIP-relative).
+			f.text = append(f.text, (regOp<<3)|0x05)
+		}
 		pos := uint64(len(f.text))
 		f.text = append(f.text, 0, 0, 0, 0)
-		f.roFixups = append(f.roFixups, spRoFix{pos: pos, key: symKey})
+		if a.TLS {
+			f.relocs = append(f.relocs, ObjReloc{
+				Section: ".text", Offset: pos, Symbol: symKey,
+				Type: R_X86_64_TPOFF32, Addend: int64(a.Disp),
+			})
+		} else {
+			f.roFixups = append(f.roFixups, spRoFix{pos: pos, key: symKey})
+		}
 		return
 	}
 	needSIB := a.Index >= 0 || base == 4
@@ -457,8 +474,24 @@ func (f *funcState) encMovExtend(dst, src int, fromSize, toSize int, signed bool
 	f.text = append(f.text, 0x0F, op2, 0xC0|(df<<3)|sf)
 }
 
-// encLeaRegMem emits lea reg, [addr].
+// encLeaRegMem emits reg = &addr. LEA ignores the FS segment base, so TLS
+// addresses are built from the thread pointer stored at FS:0 plus TPOFF.
 func (f *funcState) encLeaRegMem(reg int, a Addr) {
+	if a.TLS && a.Sym != "" {
+		rf, re := regField(reg)
+		f.text = append(f.text, 0x64)
+		f.text = append(f.text, rexByte(true, re, false, false)...)
+		f.text = append(f.text, 0x8B, (rf<<3)|0x04, 0x25, 0, 0, 0, 0) // mov reg, fs:[0]
+		f.text = append(f.text, rexByte(true, re, false, false)...)
+		f.text = append(f.text, 0x81, 0xC0|rf) // add reg, imm32
+		pos := uint64(len(f.text))
+		f.text = append(f.text, 0, 0, 0, 0)
+		f.relocs = append(f.relocs, ObjReloc{
+			Section: ".text", Offset: pos, Symbol: a.Sym,
+			Type: R_X86_64_TPOFF32, Addend: int64(a.Disp),
+		})
+		return
+	}
 	f.encRM(false, 0, []byte{0x8D}, true, reg, a, dataKeyOf(a))
 }
 

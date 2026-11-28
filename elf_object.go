@@ -43,6 +43,8 @@ func faElfRelocType(t RelocationType) (uint32, error) {
 		return 4, nil
 	case R_X86_64_GOTPCREL:
 		return 9, nil
+	case R_X86_64_TPOFF32:
+		return 23, nil
 	}
 	return 0, fmt.Errorf("unsupported relocation type %d", int(t))
 }
@@ -59,6 +61,7 @@ const (
 	faSHFAlloc    = 0x2
 	faSHFExec     = 0x4
 	faSHFInfoLink = 0x40
+	faSHFTLS      = 0x400
 
 	faSTBLocal   = 0
 	faSTBGlobal  = 1
@@ -66,6 +69,7 @@ const (
 	faSTTObject  = 1
 	faSTTFunc    = 2
 	faSTTSection = 3
+	faSTTTLS     = 6
 
 	faSHNUndef  = 0
 	faSHNCommon = 0xFFF2
@@ -104,7 +108,7 @@ func (o *ObjectFile) WriteELF(path string) error {
 	// Section symbols needed for section-relative relocations.
 	needSecSym := map[string]bool{}
 	isSecName := func(n string) bool {
-		return n == ".text" || n == ".rodata" || n == ".data" || n == ".bss"
+		return n == ".text" || n == ".rodata" || n == ".data" || n == ".bss" || n == ".tdata" || n == ".tbss"
 	}
 	for _, r := range o.Relocs {
 		if isSecName(r.Symbol) {
@@ -140,7 +144,7 @@ func (o *ObjectFile) WriteELF(path string) error {
 
 	// Section index placeholder: assigned below; section syms reference
 	// section names, resolved after layout.
-	secOrder := []string{".text", ".rodata", ".data", ".bss"}
+	secOrder := []string{".text", ".rodata", ".data", ".bss", ".tdata", ".tbss"}
 	for _, sn := range secOrder {
 		if needSecSym[sn] {
 			idx := addSym(faSymOut{name: sn, bind: faSTBLocal, typ: faSTTSection, sec: sn})
@@ -167,6 +171,8 @@ func (o *ObjectFile) WriteELF(path string) error {
 			t = faSTTFunc
 		} else if ex.typ == "object" {
 			t = faSTTObject
+		} else if s.TLS {
+			t = faSTTTLS
 		}
 		idx := addSym(faSymOut{name: s.Name, bind: faSTBLocal, typ: t, sec: s.Section, value: s.Offset, size: s.Size})
 		symIdx[s.Name] = idx
@@ -190,6 +196,8 @@ func (o *ObjectFile) WriteELF(path string) error {
 				t = faSTTFunc
 			} else if ex.typ == "object" {
 				t = faSTTObject
+			} else if s.TLS {
+				t = faSTTTLS
 			}
 			idx := addSym(faSymOut{name: s.Name, bind: faSTBGlobal, typ: t, sec: s.Section, value: s.Offset, size: s.Size})
 			symIdx[s.Name] = idx
@@ -210,6 +218,11 @@ func (o *ObjectFile) WriteELF(path string) error {
 	}
 	secs = append(secs, faSection{name: ".data", typ: faSHTProgbits, flags: faSHFAlloc | faSHFWrite, data: o.Data, align: 8})
 	secs = append(secs, faSection{name: ".bss", typ: faSHTNobits, flags: faSHFAlloc | faSHFWrite, nobits: o.BSS, align: 8})
+	secs = append(secs, faSection{name: ".tdata", typ: faSHTProgbits, flags: faSHFAlloc | faSHFWrite | faSHFTLS, data: o.TData, align: 8})
+	secs = append(secs, faSection{name: ".tbss", typ: faSHTNobits, flags: faSHFAlloc | faSHFWrite | faSHFTLS, nobits: o.TBSS, align: 8})
+	if len(relBySec[".tdata"]) > 0 {
+		secs = append(secs, faSection{name: ".rela.tdata", typ: faSHTRela, flags: faSHFInfoLink, align: 8, entsz: 24})
+	}
 	secs = append(secs, faSection{name: ".rodata", typ: faSHTProgbits, flags: faSHFAlloc, data: o.Rodata, align: 8})
 	if len(relBySec[".rodata"]) > 0 {
 		secs = append(secs, faSection{name: ".rela.rodata", typ: faSHTRela, flags: faSHFInfoLink, align: 8, entsz: 24})

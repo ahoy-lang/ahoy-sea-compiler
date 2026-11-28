@@ -30,6 +30,8 @@ const (
 	R_X86_64_PC32
 	R_X86_64_PLT32
 	R_X86_64_GOTPCREL
+	// Internal-only marker; ELF value is mapped by faElfRelocType.
+	R_X86_64_TPOFF32 RelocationType = 100
 )
 
 // Register encoding

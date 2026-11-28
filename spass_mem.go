@@ -456,7 +456,7 @@ func (f *funcState) memAddrOfIdent(name string, n *ASTNode) Addr {
 			// Function-static locals are registered as symbol-based
 			// LocalVars (see spStmtVarDecl); stores must go through the
 			// symbol, not an rbp-relative frame slot.
-			return Addr{Sym: lv.Sym, RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: sz}
+			return Addr{Sym: lv.Sym, TLS: spTLSGlobal(lv.Sym), RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: sz}
 		}
 		if lv.sretAlias {
 			return Addr{RegBase: REG_RBX, Disp: 0, Index: -1, Scale: 1, Size: sz}
@@ -1300,6 +1300,15 @@ func (f *funcState) memIntToIntReg(r, fromSize int, fromSigned bool, to CType) S
 // Globals: lookup, section rule, data folding
 // ---------------------------------------------------------------------------
 
+func spTLSGlobal(name string) bool {
+	switch name {
+	case "__ahoy_current_arena", "__ahoy_frame_arena", "__ahoy_scene_arena",
+		"__ahoy_scene_arena_next", "__ahoy_arena_arrays":
+		return true
+	}
+	return false
+}
+
 // globalAddr returns the RIP-relative address and type of a global.
 // Locals shadow globals: genRVal/addrOf check f.lookup first.
 func (s *SPass) globalAddr(name string) (Addr, CType, bool) {
@@ -1316,7 +1325,7 @@ func (s *SPass) globalAddr(name string) (Addr, CType, bool) {
 			if sz <= 0 {
 				sz = ty.Size
 			}
-			return Addr{Sym: name, RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: sz}, ty, true
+			return Addr{Sym: name, TLS: spTLSGlobal(name), RegBase: -1, Disp: 0, Index: -1, Scale: 1, Size: sz}, ty, true
 		}
 	}
 	return Addr{}, CType{}, false
@@ -1487,15 +1496,19 @@ func (s *SPass) genDataInit(sym string, n *ASTNode) error {
 		return nil
 	}
 	al := memAlignOf(s, spelling, size)
-	off := memAlignUp(uint64(len(s.data)), al)
-	for uint64(len(s.data)) < off {
-		s.data = append(s.data, 0)
+	dataSec, dataBytes := ".data", &s.data
+	if spTLSGlobal(name) {
+		dataSec, dataBytes = ".tdata", &s.tdata
 	}
-	s.data = append(s.data, buf...)
-	s.memPlaceSym(name, ".data", off, size, !isStatic)
+	off := memAlignUp(uint64(len(*dataBytes)), al)
+	for uint64(len(*dataBytes)) < off {
+		*dataBytes = append(*dataBytes, 0)
+	}
+	*dataBytes = append(*dataBytes, buf...)
+	s.memPlaceSym(name, dataSec, off, size, !isStatic)
 	for _, r := range refs {
 		s.relocs = append(s.relocs, ObjReloc{
-			Section: ".data", Offset: off + uint64(r.off),
+			Section: dataSec, Offset: off + uint64(r.off),
 			Symbol: r.sym, Type: R_X86_64_64, Addend: r.add,
 		})
 		s.memEnsureSym(r.sym, false)
@@ -1506,6 +1519,12 @@ func (s *SPass) genDataInit(sym string, n *ASTNode) error {
 // memPlaceBSS allocates zeroed storage, upgrading a previous tentative
 // entry when this is a redefinition.
 func (s *SPass) memPlaceBSS(name string, size int, al int, isStatic bool) {
+	if spTLSGlobal(name) {
+		off := memAlignUp(s.tbss, al)
+		s.tbss = off + uint64(size)
+		s.memPlaceSym(name, ".tbss", off, size, !isStatic)
+		return
+	}
 	off := memAlignUp(s.bss, al)
 	s.bss = off + uint64(size)
 	s.memPlaceSym(name, ".bss", off, size, !isStatic)
@@ -1521,14 +1540,26 @@ func (s *SPass) memPlaceSym(name, section string, off uint64, size int, glob boo
 	}
 	if idx, dup := byName[name]; dup {
 		e := &s.syms[idx]
-		e.Section, e.Offset, e.Size, e.Global = section, off, uint64(size), glob
+		e.Section, e.Offset, e.Size, e.Global, e.TLS = section, off, uint64(size), glob, strings.HasPrefix(section, ".t")
 		memGlobalsEmitted.Unlock()
 		return
+	}
+	// Earlier references may have created an undefined entry without going
+	// through this table; upgrade that entry instead of emitting a duplicate.
+	for i := range s.syms {
+		if s.syms[i].Name == name && s.syms[i].Section == "" {
+			s.syms[i].Section, s.syms[i].Offset, s.syms[i].Size = section, off, uint64(size)
+			s.syms[i].Global, s.syms[i].TLS = glob, strings.HasPrefix(section, ".t")
+			byName[name] = i
+			memGlobalsEmitted.Unlock()
+			return
+		}
 	}
 	byName[name] = len(s.syms)
 	memGlobalsEmitted.Unlock()
 	s.syms = append(s.syms, ObjSymbol{
 		Name: name, Section: section, Offset: off, Global: glob, Size: uint64(size),
+		TLS: strings.HasPrefix(section, ".t"),
 	})
 }
 

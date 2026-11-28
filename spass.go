@@ -303,6 +303,7 @@ type SVal struct {
 type Addr struct {
 	// Exactly one of Sym / RegBase is the addressing mode:
 	Sym     string // global/section label (RIP-relative); "" if reg-based
+	TLS     bool   // Sym is a TLS symbol accessed relative to FS
 	RegBase int    // physical base register (REG_RBP etc.); -1 if Sym
 	Disp    int    // displacement
 	Index   int    // index register, -1 if none (scaled by Scale)
@@ -380,6 +381,8 @@ type SPass struct {
 	rodata []byte
 	data   []byte
 	bss    uint64
+	tdata  []byte
+	tbss   uint64
 	syms   []ObjSymbol
 	relocs []ObjReloc
 
@@ -1766,6 +1769,8 @@ func (s *SPass) finish() *ObjectFile {
 		Rodata:  s.rodata,
 		Data:    s.data,
 		BSS:     s.bss,
+		TData:   s.tdata,
+		TBSS:    s.tbss,
 		Symbols: s.syms,
 		Relocs:  s.relocs,
 	}
