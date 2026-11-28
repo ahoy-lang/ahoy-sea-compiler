@@ -1065,11 +1065,11 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 	if isVarArg {
 		f.encMovRegImm(REG_RAX, strconv.Itoa(nFloatArgs), CType{Name: "int", Size: 4, Signed: true})
 	}
-	// The call. Indirect targets load through fixed R13: the pool
+	// The call. Indirect targets load through fixed R11: the pool
 	// dispenser could hand out an already-assigned argument register
-	// (e.g. RDI), clobbering the arg. R13 is never an arg home, never
-	// handed out, and survives the call (callee-saved; no agent holds
-	// values there across a call). (EXPR-agent skeleton fix.)
+	// (e.g. RDI), clobbering the arg. R11 is never an arg home and is
+	// loaded only after all argument/scratch placement is complete, so it
+	// need only survive until the call instruction.
 	switch tgt.Kind {
 	case KConst:
 		// Direct call by symbol name (in Imm).
@@ -1077,19 +1077,19 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 	default:
 		tm := tgt
 		if tm.Kind == KMem {
-			f.encMovRegMem(REG_R13, tm.Mem, CType{Name: "ptr", Size: 8, IsPtr: true})
+			f.encMovRegMem(REG_R11, tm.Mem, CType{Name: "ptr", Size: 8, IsPtr: true})
 		} else if tm.Kind == KReg {
-			if tm.Reg != REG_R13 {
-				f.encMovRegReg(REG_R13, tm.Reg, 8)
+			if tm.Reg != REG_R11 {
+				f.encMovRegReg(REG_R11, tm.Reg, 8)
 			}
 		} else {
 			t := f.materialize(tm)
-			if t.Reg != REG_R13 {
-				f.encMovRegReg(REG_R13, t.Reg, 8)
+			if t.Reg != REG_R11 {
+				f.encMovRegReg(REG_R11, t.Reg, 8)
 			}
 		}
 		// Function pointer in a register.
-		f.encCallReg(REG_R13)
+		f.encCallReg(REG_R11)
 	}
 	if nStackAligned > 0 {
 		f.encAddRsp(nStackAligned)
@@ -1110,8 +1110,9 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 }
 
 // ---------------------------------------------------------------------------
-// Prologue / epilogue (mirrors the default backend: homed params,
-// callee-saved RBX/R12-R15, 16-aligned frames)
+// Prologue / epilogue (16-aligned frames; the single-pass scratch pool and
+// call-target register are all caller-saved, so no callee-saved registers need
+// saving)
 // ---------------------------------------------------------------------------
 
 // homeStructParam homes one struct parameter chunk-by-chunk, mirroring
@@ -1167,21 +1168,14 @@ func (f *funcState) homeStructParam(p *LocalVar, slot int, classes []string, arg
 // (ints from arg regs, floats from xmm regs, stack params from positive rbp
 // offsets, hidden sret pointer from RDI when largeRet). Returns nothing;
 // param homes are in f.params.
-// spSavedArea is the area pushed by emitPrologue after the frame pointer
-// is established: RBX/R12-R15 (5 regs = 40 bytes; the RBP push predates
-// `mov %rsp,%rbp` so saved RBP sits AT rbp, not below it). Frame homes
-// allocated by declare()/allocSlot() start below it; the epilogue rewinds
-// rsp to rbp-spSavedArea before popping.
-const spSavedArea = 5 * 8
+// spSavedArea is retained as the frame offset below RBP for homes. The
+// single-pass backend does not push callee-saved registers, so it is zero.
+const spSavedArea = 0
 
 func (f *funcState) emitPrologue() {
 	f.encLabel(f.name)
 	f.encPush(REG_RBP)
 	f.encMovRegReg(REG_RBP, REG_RSP, 8)
-	// Callee-saved.
-	for _, r := range []int{REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15} {
-		f.encPush(r)
-	}
 	// Incoming argument registers stay live until their homes are
 	// written below; reserve them so struct-copy scratch picks (and any
 	// other prologue scratch use) can never clobber a not-yet-homed
@@ -1223,7 +1217,8 @@ func (f *funcState) emitPrologue() {
 	// body codegen. Homes execute before the second sub, so the param area
 	// must already be reserved — otherwise homing writes below RSP
 	// (red-zone violation for big structs; engine_open crashed here).
-	// Both subs keep 16-alignment: pushes (48) ≡ 0, so total ≡ 8 mod 16.
+	// Both subs are multiples of 16. After the RBP push RSP is 16-aligned,
+	// which is the SysV requirement at each call site.
 	paramBytes := f.frame - spSavedArea
 	paramReserve := (paramBytes + 15) &^ 15
 	if paramReserve > 0 {
@@ -1302,14 +1297,13 @@ func (f *funcState) emitPrologue() {
 	f.encSubRsp(0) // patched later
 }
 
-// emitEpilogue patches the frame reservation, restores callee-saveds, and
-// emits `ret`. All `return` statements jump to f.retLabel.
+// emitEpilogue patches the frame reservation and emits `ret`. All `return`
+// statements jump to f.retLabel.
 func (f *funcState) emitEpilogue() {
 	// Second sub covers the remainder (total minus the already-reserved
-	// param area). Pushes (48) are ≡ 0 mod 16 and entry rsp is 0 mod 16,
-	// so total ≡ 8 keeps every call site at rsp ≡ 8 (misalignment
-	// faults in movaps for printf %f and friends).
-	total := ((f.frame + 15) &^ 15) + 8 - f.paramReserve
+	// param area). Both reservations are multiples of 16, keeping RSP
+	// 16-aligned at call sites after the single RBP push.
+	total := ((f.frame + 15) &^ 15) - f.paramReserve
 	if total < 0 {
 		total = 0
 	}
@@ -1322,9 +1316,6 @@ func (f *funcState) emitEpilogue() {
 		f.encMovRegMem(REG_RAX, Addr{RegBase: REG_RAX, Disp: 0, Index: -1, Scale: 1, Size: 8}, CType{Name: "ptr", Size: 8})
 	}
 	f.encLeaRegMem(REG_RSP, Addr{RegBase: REG_RBP, Disp: -spSavedArea, Index: -1, Scale: 1, Size: 8})
-	for i := len([]int{REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15}) - 1; i >= 0; i-- {
-		f.encPop([]int{REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15}[i])
-	}
 	f.encPop(REG_RBP)
 	f.encRet()
 }
