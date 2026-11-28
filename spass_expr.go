@@ -2236,9 +2236,26 @@ func (f *funcState) exCallRetType(n *ASTNode) (CType, bool) {
 	return exLongTy, true
 }
 
+// exStripFunctionDeref removes the explicit dereference in `(*fp)(...)`.
+// Sea stores function pointers as plain pointer values; dereferencing one
+// yields a function designator, which decays straight back to that same
+// address. Loading through it would read code bytes as a new pointer.
+// Strip exactly one level: in `(**pp)()`, the inner `*pp` is a real load of
+// the function pointer and must still be evaluated.
+func exStripFunctionDeref(t *ASTNode) *ASTNode {
+	if t == nil || len(t.Children) == 0 {
+		return t
+	}
+	if t.Type == NodeDereference || (t.Type == NodeUnaryOp && t.Operator == "*") {
+		return t.Children[0]
+	}
+	return t
+}
+
 // exIndirectTargetSpelling recovers the pointed-to type spelling of a
 // call target: cast DataTypes, declared identifier types, or member types.
 func exIndirectTargetSpelling(f *funcState, t *ASTNode) (string, bool) {
+	t = exStripFunctionDeref(t)
 	switch t.Type {
 	case NodeCast:
 		if t.DataType != "" {
@@ -2461,7 +2478,7 @@ func (f *funcState) exCallIndirect(target *ASTNode, argNodes []*ASTNode, n *ASTN
 			nFloat++
 		}
 	}
-	tv := f.exSpill(f.genRVal(target))
+	tv := f.exSpill(f.genRVal(exStripFunctionDeref(target)))
 	return f.emitCall(tv, true, nFloat, args, retTy, sret)
 }
 

@@ -877,10 +877,12 @@ var spIntArgRegs = []int{REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9}
 // Placement then uses only RAX/R10/R11 as staging (never arg regs) plus
 // direct mem/reg/imm forms that need no scratch at all.
 func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []SVal, retTy CType, sretBuf *Addr) SVal {
-	// Phase 0: hidden sret pointer occupies RDI when returning large.
+	// Phase 0: a hidden sret pointer consumes the first integer argument
+	// register. Materialize it only after argument placement: stack struct
+	// copies and spill staging use the rotating scratch pool, which includes
+	// RDI and would otherwise destroy the return-buffer pointer.
 	intStart := 0
 	if sretBuf != nil {
-		f.encLeaRegMem(REG_RDI, *sretBuf)
 		intStart = 1
 	}
 	// Spill the indirect-call target first: arg spilling below uses
@@ -1054,6 +1056,11 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 				f.encMovRegImm(sl.reg, v.Imm, nt)
 			}
 		}
+	}
+	// All scratch-using argument placement is complete. RDI is reserved for
+	// the hidden return pointer when the callee returns a large struct.
+	if sretBuf != nil {
+		f.encLeaRegMem(REG_RDI, *sretBuf)
 	}
 	if isVarArg {
 		f.encMovRegImm(REG_RAX, strconv.Itoa(nFloatArgs), CType{Name: "int", Size: 4, Signed: true})

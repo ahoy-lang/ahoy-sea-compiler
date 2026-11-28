@@ -782,6 +782,57 @@ int main() {
 }`, 82) // (217 + 121) % 256
 }
 
+func TestSpassMemE2E_ExternalSRetWithMemoryArg(t *testing.T) {
+	src := `
+struct Big { long a, b, c; };
+struct Big make(struct Big x);
+int main() {
+    struct Big x = {1, 2, 3};
+    x.a = x.a + 1; x.b = x.b + 2; x.c = x.c + 3;
+    x.a = x.a + 4; x.b = x.b + 5; x.c = x.c + 6;
+    x.a = x.a + 7; x.b = x.b + 8; x.c = x.c + 9;
+    x.a = x.a + 10;
+    struct Big y = make(x);
+    return y.a == 33 && y.b == 27 && y.c == 31 ? 0 : 1;
+}`
+	p := NewParser(src)
+	ast, err := p.Parse()
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	funcs := map[string]*FunctionSignature{
+		"make": {ReturnType: "struct Big", ParamTypes: []string{"struct Big"}},
+	}
+	sp := NewSPass(p.structs, p.typedefs, p.enums, funcs, nil, 0)
+	if err := sp.genTU(ast); err != nil {
+		t.Fatalf("genTU: %v", err)
+	}
+	have := map[string]bool{}
+	for _, sy := range sp.syms {
+		have[sy.Name] = true
+	}
+	for _, r := range sp.relocs {
+		if r.Symbol == "" || strings.HasPrefix(r.Symbol, ".") || have[r.Symbol] {
+			continue
+		}
+		sp.syms = append(sp.syms, ObjSymbol{Name: r.Symbol})
+		have[r.Symbol] = true
+	}
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "helper.c")
+	if err := os.WriteFile(helper, []byte(`
+struct Big { long a, b, c; };
+struct Big make(struct Big x) {
+    x.a += 10; x.b += 10; x.c += 10;
+    return x;
+}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := memLinkAndRun(t, sp.finish(), []string{helper}); got != 0 {
+		t.Errorf("external sret + memory arg: exit = %d, want 0", got)
+	}
+}
+
 func TestSpassMemE2E_StructAssignStabilizesSource(t *testing.T) {
 	memE2E(t, "struct-assign-source", `
 struct S { long a, b, c, d; };

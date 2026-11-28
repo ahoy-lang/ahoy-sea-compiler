@@ -23,7 +23,8 @@ GOAMD64="${GOAMD64:-$level}" go build -o ccompiler .
 # executable is still compiled cold. Set SEA_SKIP_BELL_PCH=1 to opt out.
 if [ "${SEA_SKIP_BELL_PCH:-0}" != 1 ] && { [ -f ../bell/output/bell_unity.c ] || [ -x ../ahoy/ahoy-bin ]; }; then
     sea="$PWD/ccompiler"
-    raylib="$PWD/../ahoy/repos/raylib/src/libraylib.a"
+    raylib_dir="$PWD/../ahoy/repos/raylib/src"
+    raylib="$raylib_dir/libraylib.a"
     ahoy="$PWD/../ahoy/ahoy-bin"
     rm -rf header-cache
     prefill() {
@@ -36,7 +37,7 @@ if [ "${SEA_SKIP_BELL_PCH:-0}" != 1 ] && { [ -f ../bell/output/bell_unity.c ] ||
             cd ../bell
             SEA_HEADER_CACHE_BUILD=1 SEA_HEADER_CACHE_PREFILL=1 \
                 "$sea" output/bell_unity.c -single-pass "${def_args[@]}" \
-                -I repos -I repos/box2d/include -I repos/box3d/include \
+                -I repos -I "$raylib_dir" -I repos/box2d/include -I repos/box3d/include \
                 -I repos/SDL3/include \
                 "$raylib" >/dev/null
         )

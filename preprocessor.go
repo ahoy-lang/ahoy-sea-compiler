@@ -55,8 +55,10 @@ func NewPreprocessor() *Preprocessor {
 		// this compiler cannot parse, and inlining them breaks the TU
 		// (angle includes that miss every path are stubbed as before).
 		// Project headers resolve via -I, the main file's dir, or the
-		// includer's dir. The stale clibs path is kept harmlessly.
-		includePaths: []string{".", "/home/lee/Documents/clibs/raylib/src"},
+		// includer's dir. Do not seed a machine-specific raylib path here:
+		// it can shadow the project's explicitly selected raylib headers
+		// and produce layouts that disagree with the linked library.
+		includePaths: []string{"."},
 		processed:    make(map[string]bool),
 		typedefMap:   make(map[string]*StructDef),
 		structMap:    make(map[string]*StructDef),
@@ -1521,7 +1523,7 @@ func (p *Preprocessor) process(source string, persistCond bool) (string, error) 
 				// headers like <SDL3/SDL_gpu.h> resolve via -I); only skip
 				// when truly unfindable (real system headers).
 				if strings.HasPrefix(originalFilename, "<") {
-					if content, err := p.processInclude(filename); err == nil {
+					if content, err := p.processInclude(filename, false); err == nil {
 						result.WriteString(content)
 						result.WriteString("\n")
 						continue
@@ -1531,7 +1533,7 @@ func (p *Preprocessor) process(source string, persistCond bool) (string, error) 
 				}
 
 				// Read and process included file
-				content, err := p.processInclude(filename)
+				content, err := p.processInclude(filename, true)
 				if err != nil {
 					// For now, just skip includes we can't find
 					result.WriteString(fmt.Sprintf("// Skipped: #include %s\n", filename))
@@ -1718,7 +1720,7 @@ func (p *Preprocessor) process(source string, persistCond bool) (string, error) 
 	return result.String(), nil
 }
 
-func (p *Preprocessor) processInclude(filename string) (string, error) {
+func (p *Preprocessor) processInclude(filename string, quoted bool) (string, error) {
 	// Check if already processed (avoid cycles)
 	if p.processed[filename] {
 		seaPPTrace("processInclude(%q): already processed (raw)", filename)
@@ -1737,7 +1739,19 @@ func (p *Preprocessor) processInclude(filename string) (string, error) {
 		}
 	}
 
-	// Otherwise, search in include paths
+	// Quoted includes resolve beside the including file before any -I path.
+	// This matters when a project vendors a newer raylib/cgltf header than the
+	// stale default clibs path: the linked library and parsed layout must come
+	// from the same raylib tree.
+	if quoted && !found && len(p.dirStack) > 0 {
+		testPath := filepath.Join(p.dirStack[len(p.dirStack)-1], filename)
+		if _, err := os.Stat(testPath); err == nil {
+			fullPath = testPath
+			found = true
+		}
+	}
+
+	// Otherwise search include paths in order.
 	if !found {
 		for _, searchPath := range p.includePaths {
 			testPath := filepath.Join(searchPath, filename)
@@ -1749,9 +1763,9 @@ func (p *Preprocessor) processInclude(filename string) (string, error) {
 		}
 	}
 
-	// Quoted includes also resolve relative to the including file first
-	// (proper C behavior); do it here via the directory stack.
-	if !found && len(p.dirStack) > 0 {
+	// Angle includes use -I paths first; retain the includer directory as a
+	// fallback for project layouts that rely on it.
+	if !quoted && !found && len(p.dirStack) > 0 {
 		testPath := filepath.Join(p.dirStack[len(p.dirStack)-1], filename)
 		if _, err := os.Stat(testPath); err == nil {
 			fullPath = testPath
@@ -2209,7 +2223,7 @@ func (p *Preprocessor) processHeaderSimple(source string) (string, error) {
 				filename := includePathToken(directive)
 
 				// Recursively include
-				content, err := p.processInclude(filename)
+				content, err := p.processInclude(filename, strings.HasPrefix(directive[1], `"`))
 				if err != nil {
 					// Skip system headers we can't find
 					result.WriteString(fmt.Sprintf("// Skipped: #include %s\n", filename))

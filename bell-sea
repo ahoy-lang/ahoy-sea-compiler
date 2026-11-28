@@ -183,7 +183,7 @@ fi
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/ahoy/sea"
 cache_key=""
 if [ -z "${AHOY_SEA_NOCACHE:-}" ]; then
-    if key_input=$( (sha1sum "$compile_c" 2>/dev/null | cut -d' ' -f1; printf '%s|' "${sea_defines[@]}"; printf 'backend=%s\n' "${sea_backend_flags[*]:-default}"; stat -c '%Y:%s' "$sea" 2>/dev/null; stat -c '%Y:%s' "$raylib_dir/libraylib.a" repos/SDL3/build/libSDL3.a repos/box2d/lib/linux/libbox2d.a repos/box3d/lib/linux/libbox3d.a 2>/dev/null; cd "$bell_dir" && find engine -type f -name '*.h' -print0 2>/dev/null | sort -z | xargs -0 sha1sum 2>/dev/null; sha1sum repos/stb_truetype.h 2>/dev/null; find "$raylib_dir" -maxdepth 1 -name '*.h' -print0 2>/dev/null | sort -z | xargs -0 sha1sum 2>/dev/null) 2>/dev/null); then
+    if key_input=$( (sha1sum "$compile_c" "$0" 2>/dev/null | cut -d' ' -f1; printf '%s|' "${sea_defines[@]}"; printf 'backend=%s\n' "${sea_backend_flags[*]:-default}"; stat -c '%Y:%s' "$sea" 2>/dev/null; stat -c '%Y:%s' "$raylib_dir/libraylib.a" repos/SDL3/build/libSDL3.a repos/box2d/lib/linux/libbox2d.a repos/box3d/lib/linux/libbox3d.a 2>/dev/null; cd "$bell_dir" && find engine -type f -name '*.h' -print0 2>/dev/null | sort -z | xargs -0 sha1sum 2>/dev/null; sha1sum repos/stb_truetype.h "$raylib_dir/external/cgltf.h" 2>/dev/null; find "$raylib_dir" -maxdepth 1 -name '*.h' -print0 2>/dev/null | sort -z | xargs -0 sha1sum 2>/dev/null) 2>/dev/null); then
         cache_key=$(printf '%s' "$key_input" | sha1sum | cut -c1-16)
     fi
 fi
@@ -209,7 +209,7 @@ set +e
 SEA_PROGRESS_FILE="$progress_file" "$sea" "$compile_c" -o "$out_bin" \
     "${sea_backend_flags[@]}" \
     "${sea_defines[@]}" \
-    -I repos -I repos/box2d/include -I repos/box3d/include -I repos/SDL3/include \
+    -I repos -I "$raylib_dir" -I repos/box2d/include -I repos/box3d/include -I repos/SDL3/include \
     "$raylib_dir/libraylib.a" -lm -lpthread -ldl -lrt -lX11 \
     repos/SDL3/build/libSDL3.a \
     -lX11 -lXext -lXrandr -lXcursor -lXi -lXinerama -lXxf86vm -lXfixes \

@@ -7,6 +7,32 @@ import (
 	"testing"
 )
 
+// Regression: `(*fp)(...)` must call the function pointer value directly.
+// Loading through the pointer reads code bytes and builds a bogus target.
+func TestSPassExplicitFunctionPointerCalls(t *testing.T) {
+	const src = `
+static int hits = 0;
+static void bump(void) { hits++; }
+static void (*g_cb)(void) = bump;
+static void invoke(void (*cb)(void)) { (*cb)(); }
+int main(void) {
+    invoke(bump);
+    (*g_cb)();
+    return hits == 2 ? 0 : 1;
+}`
+	dir := t.TempDir()
+	out := filepath.Join(dir, "prog")
+	cp := NewCompilerPipeline(src, CompilerOptions{SinglePass: true, UseFastAsm: true, NoDefaultRaylib: true})
+	cp.sourceFile = filepath.Join(dir, "t.c")
+	cp.outputFile = out
+	if err := cp.Compile(); err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if err := exec.Command(out).Run(); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+}
+
 // Regression: bell's engine/glue.h declares a local function pointer
 // (`void (*finish)(void);`) inside ahoy_gfx_finish. The parser used to fail
 // with "expected identifier", so `./run.sh editor -sea` could not compile
