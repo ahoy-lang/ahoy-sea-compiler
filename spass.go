@@ -1212,11 +1212,14 @@ func (f *funcState) emitPrologue() {
 	}
 	for i := range f.params {
 		p := &f.params[i]
-		// Large structs (>16B) arrive by pointer (sea internal ABI).
-		// Allocate the pointer slot and the struct home here; homing
-		// and the copy happen in the home pass below (after the first
-		// reservation), so nothing executes below a reserved RSP.
-		if p.Type.Size > 32 && !p.Type.IsPtr && !p.Type.IsFloat && !p.Type.IsVoid {
+		// Large structs (>16B) arrive by pointer (sea internal ABI),
+		// except all-integer 17-32B structs, which the optimized
+		// register path carries as eightbyte chunks. This must mirror
+		// exCallArgs' spRegStructSp decision exactly: a mixed struct
+		// such as Camera2D (int,int,sse) is passed by pointer at the
+		// call site, so homing it as chunks here shifts every later
+		// argument by one register/stack slot.
+		if p.Type.Size > 16 && !p.Type.IsPtr && !p.Type.IsFloat && !p.Type.IsVoid && !spRegStructSp(p.Type, f.sp) {
 			p.Offset = f.allocSlot(8) // pointer home (filled below)
 			p.homedByAddr = true
 			// Full-struct home for the copy target.
@@ -1978,6 +1981,16 @@ func (f *funcState) genFunction(fn *ASTNode) (err error) {
 			if pty.IsFloat {
 				if xmmUsed < 8 {
 					xmmUsed++
+				} else {
+					stackParams++
+				}
+				continue
+			}
+			if pty.Size > 16 && !pty.IsPtr && !pty.IsFloat && !pty.IsVoid && !spRegStructSp(pty, f.sp) {
+				// By-pointer struct: one GP register, like the
+				// prologue and emitCall assign.
+				if gpUsed < capGp {
+					gpUsed++
 				} else {
 					stackParams++
 				}

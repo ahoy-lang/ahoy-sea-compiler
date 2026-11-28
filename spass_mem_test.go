@@ -833,6 +833,40 @@ struct Big make(struct Big x) {
 	}
 }
 
+func TestSpassMemE2E_ZeroNestedStructInitializer(t *testing.T) {
+	exE2E(t, "zero-nested-struct", `
+struct Vec { float x, y; };
+struct Camera { struct Vec offset, target; int mode; };
+static int check(struct Camera c) {
+    return c.offset.x == 0.0f && c.offset.y == 0.0f &&
+           c.target.x == 0.0f && c.target.y == 0.0f && c.mode == 0 ? 0 : 1;
+}
+int main() {
+    return check((struct Camera){0});
+}`, 0)
+}
+
+func TestSpassMemE2E_MixedRegisterStructArg(t *testing.T) {
+	// A 24-byte struct whose first two eightbytes are nested structs
+	// (classified "int" because their type name has no float/double)
+	// and whose last eightbyte is float ("sse") must be passed by
+	// pointer on internal calls. The prologue must not home it as
+	// register chunks: that shifts every later argument and, for the
+	// caller's Camera2D, loads uninitialized registers/stack slots.
+	exE2E(t, "mixed-register-struct-arg", `
+struct V { float x, y; };
+struct Camera { struct V offset, target; float rotation, zoom; };
+static int check(struct Camera c, int extra) {
+    return c.offset.x == 1.0f && c.offset.y == 2.0f &&
+           c.target.x == 3.0f && c.target.y == 4.0f &&
+           c.rotation == 5.0f && c.zoom == 6.0f && extra == 7 ? 0 : 1;
+}
+int main() {
+    struct Camera c = {{1, 2}, {3, 4}, 5, 6};
+    return check(c, 7);
+}`, 0)
+}
+
 func TestSpassMemE2E_StructAssignStabilizesSource(t *testing.T) {
 	memE2E(t, "struct-assign-source", `
 struct S { long a, b, c, d; };

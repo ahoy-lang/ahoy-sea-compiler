@@ -2230,9 +2230,12 @@ func (f *funcState) memInitMember(base Addr, m *StructMember, ch *ASTNode, n *AS
 		}
 		return
 	}
-	// Const-zero into an aggregate member: already zeroed.
-	if m.Size > 8 || len(m.Dims) > 0 {
-		if v, ok := f.sp.memConstUint(ch); ok && v == 0 {
+	// Const-zero into an aggregate member: the enclosing initializer already
+	// zeroed the whole object. Struct members can be <=8 bytes (Vector2), so
+	// size alone is not enough to recognize the aggregate case.
+	if v, ok := f.sp.memConstUint(ch); ok && v == 0 {
+		_, isStruct := memStructBase(f.sp, m.Type)
+		if m.Size > 8 || len(m.Dims) > 0 || isStruct {
 			return
 		}
 	}
