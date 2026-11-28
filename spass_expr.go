@@ -1278,12 +1278,13 @@ func invertCmpOp(op string) string {
 }
 
 // branchOnCompareExpr jumps directly from cmp/ucomiss for scalar comparisons,
-// avoiding a setcc/materialize/test round trip. It returns false for pointer
-// comparisons so the general expression path can handle them.
+// avoiding a setcc/materialize/test round trip. Pointer comparisons take the
+// same path: cmp works on 64-bit pointers, and unsigned conditions are the
+// correct semantics for ordered pointer comparisons.
 func (f *funcState) branchOnCompareExpr(n *ASTNode, wantTrue bool, label string) bool {
 	lt, ok1 := f.exRValType(n.Children[0])
 	rt, ok2 := f.exRValType(n.Children[1])
-	if !ok1 || !ok2 || lt.IsPtr || rt.IsPtr {
+	if !ok1 || !ok2 {
 		return false
 	}
 	lv := f.exSpill(f.genRVal(n.Children[0]))
