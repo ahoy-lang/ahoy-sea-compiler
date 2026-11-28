@@ -2247,6 +2247,43 @@ func (f *funcState) truthy(v SVal) SVal {
 	panic("spass: truthy of " + v.Type.Name)
 }
 
+// branchOnExpr emits a conditional jump for an expression without forcing a
+// logical &&/|| result through an integer temp. Each operand is evaluated once
+// and short-circuit semantics are preserved.
+func (f *funcState) branchOnExpr(n *ASTNode, wantTrue bool, label string) {
+	if n != nil && n.Type == NodeBinaryOp && exIsCompareOp(n.Operator) && len(n.Children) == 2 {
+		if f.branchOnCompareExpr(n, wantTrue, label) {
+			return
+		}
+	}
+	if n != nil && n.Type == NodeBinaryOp && (n.Operator == "&&" || n.Operator == "||") && len(n.Children) == 2 {
+		left, right := n.Children[0], n.Children[1]
+		if n.Operator == "&&" {
+			if wantTrue {
+				short := f.localLabel("branch_and_short")
+				f.branchOnExpr(left, false, short)
+				f.branchOnExpr(right, true, label)
+				f.defineLabel(short)
+			} else {
+				f.branchOnExpr(left, false, label)
+				f.branchOnExpr(right, false, label)
+			}
+		} else {
+			if wantTrue {
+				f.branchOnExpr(left, true, label)
+				f.branchOnExpr(right, true, label)
+			} else {
+				short := f.localLabel("branch_or_short")
+				f.branchOnExpr(left, true, short)
+				f.branchOnExpr(right, false, label)
+				f.defineLabel(short)
+			}
+		}
+		return
+	}
+	f.branchOn(f.genRVal(n), wantTrue, label)
+}
+
 // branchOn emits a conditional jump to label: taken iff (v != 0) ==
 // wantTrue. Integers/pointers use test+jcc; floats use ucomisd with
 // explicit NaN handling (unordered counts as false).

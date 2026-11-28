@@ -1254,6 +1254,90 @@ func (f *funcState) exLogical(n *ASTNode, op string) SVal {
 	return f.load(slot, exIntTy)
 }
 
+// invertCmpOp returns the opposite ordered comparison.
+func invertCmpOp(op string) string {
+	switch op {
+	case "==":
+		return "!="
+	case "!=":
+		return "=="
+	case "<":
+		return ">="
+	case "<=":
+		return ">"
+	case ">":
+		return "<="
+	case ">=":
+		return "<"
+	}
+	panic("spass: bad comparison " + op)
+}
+
+// branchOnCompareExpr jumps directly from cmp/ucomiss for scalar comparisons,
+// avoiding a setcc/materialize/test round trip. It returns false for pointer
+// comparisons so the general expression path can handle them.
+func (f *funcState) branchOnCompareExpr(n *ASTNode, wantTrue bool, label string) bool {
+	lt, ok1 := f.exRValType(n.Children[0])
+	rt, ok2 := f.exRValType(n.Children[1])
+	if !ok1 || !ok2 || lt.IsPtr || rt.IsPtr {
+		return false
+	}
+	lv := f.exSpill(f.genRVal(n.Children[0]))
+	rv := f.exSpill(f.genRVal(n.Children[1]))
+	if lt.IsFloat || rt.IsFloat {
+		// ucomisd reads 64 bits; convert float operands exactly to double.
+		ls := f.tempSlot(8)
+		rs := f.tempSlot(8)
+		lc := f.materialize(f.spStmtMaybeConvert(lv, exDoubleTy))
+		rc := f.materialize(f.spStmtMaybeConvert(rv, exDoubleTy))
+		if lc.Kind != KXMM || rc.Kind != KXMM {
+			panic(unsupported("float comparison branch", n))
+		}
+		f.store(ls, lc)
+		f.store(rs, rc)
+		lm := f.scratchXMM()
+		rm := f.scratchXMMNot(lm)
+		f.encMovXMMMem(lm, ls, true)
+		f.encMovXMMMem(rm, rs, true)
+		f.encUcomisd(lm, rm)
+		if n.Operator == "!=" {
+			if wantTrue {
+				f.encJcc(0x8A, label) // unordered !=
+				f.encJcc(ccNE, label)
+			} else {
+				ordered := f.localLabel("cmp_ne_ordered")
+				f.encJcc(0x8A, ordered)
+				f.encJcc(ccE, label)
+				f.defineLabel(ordered)
+			}
+			return true
+		}
+		if wantTrue {
+			ordered := f.localLabel("cmp_ordered")
+			f.encJcc(0x8A, ordered)
+			f.encJcc(cmpCond(n.Operator, true), label)
+			f.defineLabel(ordered)
+		} else {
+			f.encJcc(0x8A, label) // unordered makes every other comparison false
+			f.encJcc(cmpCond(invertCmpOp(n.Operator), true), label)
+		}
+		return true
+	}
+	ct := exArithType(n.Operator, lt, rt)
+	lm := f.materialize(f.exConv(lv, ct))
+	rm := f.materialize(f.exConv(rv, ct))
+	if lm.Kind != KReg || rm.Kind != KReg {
+		panic(unsupported("integer comparison branch", n))
+	}
+	f.encALURegReg("cmp", lm.Reg, rm.Reg)
+	op := n.Operator
+	if !wantTrue {
+		op = invertCmpOp(op)
+	}
+	f.encJcc(cmpCond(op, !ct.Signed && !ct.IsFloat), label)
+	return true
+}
+
 // exIntCmp emits a 64-bit signed/unsigned comparison. Operands are already
 // converted to the common type and are 64-bit-invariant-clean, so a single
 // 64-bit cmp is exactly C semantics (verified: extensions preserve order).
@@ -1914,14 +1998,13 @@ func (f *funcState) exTernary(n *ASTNode) SVal {
 	if len(n.Children) != 3 {
 		panic(unsupported("malformed ternary", n))
 	}
-	c := f.genRVal(n.Children[0])
 	t1, ok1 := f.exRValType(n.Children[1])
 	t2, ok2 := f.exRValType(n.Children[2])
 	if (ok1 && t1.IsVoid) || (ok2 && t2.IsVoid) {
 		// `c ? f() : g()` with void arms: evaluate for effect only.
 		lv := f.localLabel("ex_tv_e")
 		le := f.localLabel("ex_tv_n")
-		f.branchOn(c, false, lv)
+		f.branchOnExpr(n.Children[0], false, lv)
 		f.exSpill(f.genRVal(n.Children[1]))
 		f.encJmp(le)
 		f.defineLabel(lv)
@@ -1937,7 +2020,7 @@ func (f *funcState) exTernary(n *ASTNode) SVal {
 	slot := f.tempSlot(sz)
 	lElse := f.localLabel("ex_te")
 	lEnd := f.localLabel("ex_tn")
-	f.branchOn(c, false, lElse)
+	f.branchOnExpr(n.Children[0], false, lElse)
 	v1 := f.spStmtMaybeConvert(f.genRVal(n.Children[1]), ct)
 	f.spStmtStore(slot, v1, ct)
 	f.encJmp(lEnd)

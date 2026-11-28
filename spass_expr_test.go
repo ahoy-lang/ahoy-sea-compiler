@@ -52,6 +52,63 @@ func exE2E(t *testing.T, name, src string, want int) {
 	}
 }
 
+func TestSpassExprFloatMinMaxIdioms(t *testing.T) {
+	exE2E(t, "float-min-max", `
+int calls = 0;
+float next(void) { calls++; return 1.0f; }
+int main() {
+    float lo[3] = {10.0f, 10.0f, 10.0f};
+    float hi[3] = {-10.0f, -10.0f, -10.0f};
+    float x = 3.0f, y = 20.0f, z = -4.0f;
+    if (x < lo[0]) lo[0] = x;
+    if (y < lo[1]) lo[1] = y;
+    if (z > hi[2]) hi[2] = z;
+    double dlo = 4.5, dhi = -2.0, dx = 1.25, dy = -3.5;
+    if (dx < dlo) dlo = dx;
+    if (dy > dhi) dhi = dy;
+    float nan = 0.0f / 0.0f;
+    float keep = 7.0f;
+    if (nan < keep) keep = nan;
+    float nanmax = 0.0f / 0.0f;
+    if (keep > nanmax) nanmax = keep;
+    int bad = 0;
+    float side = 7.0f;
+    if (next() < side) side = next();
+    if (lo[0] != 3.0f || lo[1] != 10.0f || hi[2] != -4.0f) bad |= 1;
+    if (keep != 7.0f) bad |= 2;
+    if (nanmax == nanmax) bad |= 4;
+    if (dlo != 1.25 || dhi != -2.0) bad |= 8;
+    if (calls != 2) bad |= 16;
+    return bad;
+}`, 0)
+}
+
+func TestSpassExprBranchComparisons(t *testing.T) {
+	exE2E(t, "branch-comparisons", `
+int main() {
+    int good = 0;
+    float x = 1.0f, y = 2.0f;
+    if (x < y) good |= 1;
+    if (x <= x) good |= 2;
+    if (x == y) good |= 4;
+    if (x != y) good |= 8;
+    if (x > y) good |= 16;
+    if (x >= y) good |= 32;
+    if ((x < y) && (y > 0.0f)) good |= 64;
+    if ((x > y) || (y < 0.0f)) good |= 128;
+    unsigned u = 0;
+    if (u - 1u < 1u) good |= 256;
+    float nan = 0.0f / 0.0f;
+    if (nan == 1.0f) good |= 512;
+    if (nan != 1.0f) good |= 1024;
+    if (nan < 1.0f) good |= 2048;
+    if (nan <= 1.0f) good |= 4096;
+    if (nan > 1.0f) good |= 8192;
+    if (nan >= 1.0f) good |= 16384;
+    return good == 1099 ? 0 : 1;
+}`, 0)
+}
+
 func TestSpassExprArithWidths(t *testing.T) {
 	exE2E(t, "arith-widths", `
 int main() {

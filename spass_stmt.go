@@ -312,15 +312,120 @@ func (f *funcState) spStmtInitArray(lv *LocalVar, init *ASTNode, elemTy CType, t
 // Selection and iteration
 // ---------------------------------------------------------------------------
 
+// spSamePureLValue compares the side-effect-free lvalue shapes used by the
+// float min/max idiom. Calls, assignments, and increments are rejected so the
+// optimization cannot change how often an expression is evaluated.
+func spSamePureLValue(a, b *ASTNode) bool {
+	if a == nil || b == nil || a.Type != b.Type {
+		return false
+	}
+	switch a.Type {
+	case NodeIdentifier:
+		return a.VarName == b.VarName
+	case NodeMemberAccess:
+		return len(a.Children) == 1 && len(b.Children) == 1 && a.IsPointer == b.IsPointer && a.MemberName == b.MemberName &&
+			spSamePureLValue(a.Children[0], b.Children[0])
+	case NodeArrayAccess:
+		return len(a.Children) == 2 && len(b.Children) == 2 &&
+			spSamePureExpr(a.Children[0], b.Children[0]) &&
+			spSamePureExpr(a.Children[1], b.Children[1])
+	case NodeDereference:
+		return len(a.Children) == 1 && len(b.Children) == 1 &&
+			spSamePureExpr(a.Children[0], b.Children[0])
+	case NodeUnaryOp:
+		return a.Operator == "*" && b.Operator == "*" && len(a.Children) == 1 && len(b.Children) == 1 &&
+			spSamePureExpr(a.Children[0], b.Children[0])
+	}
+	return false
+}
+
+func spSamePureExpr(a, b *ASTNode) bool {
+	if a == nil || b == nil || a.Type != b.Type {
+		return false
+	}
+	switch a.Type {
+	case NodeNumber:
+		return a.Value == b.Value && a.DataType == b.DataType
+	case NodeIdentifier, NodeMemberAccess, NodeArrayAccess, NodeDereference:
+		return spSamePureLValue(a, b)
+	case NodeUnaryOp:
+		if a.Operator != b.Operator || len(a.Children) != 1 || len(b.Children) != 1 {
+			return false
+		}
+		switch a.Operator {
+		case "+", "-", "*", "&", "!", "~":
+			return spSamePureExpr(a.Children[0], b.Children[0])
+		}
+		return false
+	}
+	return false
+}
+
+// spStmtFloatMinMax lowers `if (v < dst) dst = v;` and the corresponding
+// greater-than form to MINSS/MAXSS. Loading v as the destination operand makes
+// SSE's NaN rule match the C conditional: a NaN comparison leaves dst unchanged.
+func (f *funcState) spStmtFloatMinMax(n *ASTNode) (bool, error) {
+	if len(n.Children) != 2 || n.Children[1].Type != NodeExprStmt || len(n.Children[1].Children) != 1 {
+		return false, nil
+	}
+	cond := n.Children[0]
+	asgn := n.Children[1].Children[0]
+	if cond.Type != NodeBinaryOp || (cond.Operator != "<" && cond.Operator != ">") || len(cond.Children) != 2 ||
+		asgn.Type != NodeAssignment || asgn.Operator != "=" || len(asgn.Children) != 2 {
+		return false, nil
+	}
+	src, dst := cond.Children[0], cond.Children[1]
+	if !spSamePureLValue(src, asgn.Children[1]) || !spSamePureLValue(dst, asgn.Children[0]) {
+		return false, nil
+	}
+	st, ok := f.exRValType(src)
+	if !ok || !st.IsFloat {
+		return false, nil
+	}
+	dt, ok := f.exLValType(dst)
+	if !ok || !dt.IsFloat || dt.Size != st.Size {
+		return false, nil
+	}
+	v := f.exSpill(f.genRVal(src))
+	if v.Kind != KMem && v.Kind != KXMM {
+		return false, unsupported("float min/max source", src)
+	}
+	a := f.exNormAddr(f.addrOf(dst))
+	a.Size = st.Size
+	x := f.scratchXMM()
+	if v.Kind == KXMM {
+		if v.Reg != x {
+			f.encMovXMMReg(x, v.Reg)
+		}
+	} else {
+		f.encMovXMMMem(x, v.Mem, true)
+	}
+	cur := f.scratchXMMNot(x)
+	f.encMovXMMMem(cur, a, true)
+	opcode := byte(0x5D) // minss/minsd
+	if cond.Operator == ">" {
+		opcode = 0x5F // maxss/maxsd
+	}
+	prefix := byte(0xF3)
+	if st.Size == 8 {
+		prefix = 0xF2
+	}
+	f.encSSE(prefix, opcode, x, cur)
+	f.encMovXMMMem(x, a, false)
+	return true, nil
+}
+
 func (f *funcState) spStmtIf(n *ASTNode) error {
 	if len(n.Children) < 2 {
 		return unsupported("malformed if", n)
 	}
-	cond := f.genRVal(n.Children[0])
+	if handled, err := f.spStmtFloatMinMax(n); handled || err != nil {
+		return err
+	}
 	if len(n.Children) > 2 {
 		elseLabel := f.localLabel("if_else")
 		endLabel := f.localLabel("if_end")
-		f.branchOn(cond, false, elseLabel)
+		f.branchOnExpr(n.Children[0], false, elseLabel)
 		if err := f.genStmt(n.Children[1]); err != nil {
 			return err
 		}
@@ -332,7 +437,7 @@ func (f *funcState) spStmtIf(n *ASTNode) error {
 		f.defineLabel(endLabel)
 	} else {
 		endLabel := f.localLabel("if_end")
-		f.branchOn(cond, false, endLabel)
+		f.branchOnExpr(n.Children[0], false, endLabel)
 		if err := f.genStmt(n.Children[1]); err != nil {
 			return err
 		}
@@ -349,8 +454,7 @@ func (f *funcState) spStmtWhile(n *ASTNode) error {
 	topLabel := f.localLabel("while_top")
 	endLabel := f.localLabel("while_end")
 	f.defineLabel(topLabel)
-	cond := f.genRVal(n.Children[0])
-	f.branchOn(cond, false, endLabel)
+	f.branchOnExpr(n.Children[0], false, endLabel)
 	f.loopStack = append(f.loopStack, loopCtx{breakLabel: endLabel, continueLabel: topLabel})
 	berr := f.genStmt(n.Children[1])
 	f.loopStack = f.loopStack[:len(f.loopStack)-1]
@@ -378,8 +482,7 @@ func (f *funcState) spStmtDoWhile(n *ASTNode) error {
 		return berr
 	}
 	f.defineLabel(condLabel)
-	cond := f.genRVal(n.Children[1])
-	f.branchOn(cond, true, bodyLabel)
+	f.branchOnExpr(n.Children[1], true, bodyLabel)
 	f.defineLabel(endLabel)
 	f.spillAll()
 	return nil
@@ -410,8 +513,7 @@ func (f *funcState) spStmtFor(n *ASTNode) error {
 	endLabel := f.localLabel("for_end")
 	f.defineLabel(startLabel)
 	if cond != nil {
-		cv := f.genRVal(cond)
-		f.branchOn(cv, false, endLabel)
+		f.branchOnExpr(cond, false, endLabel)
 	}
 	f.loopStack = append(f.loopStack, loopCtx{breakLabel: endLabel, continueLabel: contLabel})
 	var berr error
