@@ -2532,8 +2532,9 @@ func (f *funcState) exCall(n *ASTNode) SVal {
 		}
 	}
 	target := SVal{Kind: KConst, Type: exPtrTy, Imm: name}
+	internal := f.exIsInternalCall(name, false)
 	var sretBuf *Addr
-	if sigKnown && isLargeStructSp(retTy) {
+	if sigKnown && isLargeStructSp(retTy) && (!internal || !spRegStructSp(retTy, f.sp)) {
 		// Large struct return: allocate the caller's buffer; emitCall
 		// passes its address in RDI itself (phase 0), so the buffer is
 		// only referenced here for collecting the result value.
@@ -2555,7 +2556,7 @@ func (f *funcState) exCallIndirect(target *ASTNode, argNodes []*ASTNode, n *ASTN
 	}
 	args := f.exCallArgs(argNodes, "", nil, false, true)
 	var sret *Addr
-	if isLargeStructSp(retTy) {
+	if isLargeStructSp(retTy) && !spRegStructSp(retTy, f.sp) {
 		slot := f.tempSlot(retTy.Size)
 		sret = &slot
 	}
@@ -2566,7 +2567,8 @@ func (f *funcState) exCallIndirect(target *ASTNode, argNodes []*ASTNode, n *ASTN
 		}
 	}
 	tv := f.exSpill(f.genRVal(exStripFunctionDeref(target)))
-	return f.emitCall(tv, true, nFloat, args, retTy, sret)
+	ret := f.emitCall(tv, true, nFloat, args, retTy, sret)
+	return f.exCollectCall(ret, retTy, n, true, true)
 }
 
 // exCallArgs evaluates arguments left-to-right with conversions and the
@@ -2635,7 +2637,9 @@ func (f *funcState) exCallArgs(argNodes []*ASTNode, name string, fixed []string,
 			// stack area (register chunking is wrong above two
 			// eightbytes and miscompiled BeginTextureMode).
 			if v.Type.Size > 16 {
-				if f.exIsInternalCall(name, indirect) {
+				if f.exIsInternalCall(name, indirect) && spRegStructSp(v.Type, f.sp) {
+					args = append(args, f.exStructChunks(v)...)
+				} else if f.exIsInternalCall(name, indirect) {
 					args = append(args, f.exStructAddr(v))
 				} else {
 					// External MEMORY-class struct: copy it to a stable
@@ -2745,6 +2749,26 @@ func (f *funcState) exCollectCall(ret SVal, retTy CType, n *ASTNode, sigKnown, i
 		return SVal{Kind: KVoid}
 	}
 	if isLargeStructSp(retTy) {
+		if internal && spRegStructSp(retTy, f.sp) {
+			slot := f.tempSlot(retTy.Size)
+			slot.Size = retTy.Size
+			off := 0
+			for _, reg := range []int{REG_RAX, REG_RDX, REG_RCX, REG_R8} {
+				if off >= retTy.Size {
+					break
+				}
+				a := slot
+				a.Disp += off
+				chunk := 8
+				if retTy.Size-off < chunk {
+					chunk = retTy.Size - off
+				}
+				a.Size = chunk
+				f.store(a, SVal{Kind: KReg, Type: CType{Name: "long", Size: 8, Signed: true}, Reg: reg})
+				off += chunk
+			}
+			return SVal{Kind: KMem, Type: retTy, Mem: slot}
+		}
 		// Value already in the sret buffer (KMem from emitCall).
 		return ret
 	}

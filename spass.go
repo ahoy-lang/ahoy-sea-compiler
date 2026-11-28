@@ -1111,9 +1111,8 @@ func (f *funcState) emitCall(target SVal, isVarArg bool, nFloatArgs int, args []
 	if retTy.IsVoid {
 		return SVal{Kind: KVoid}
 	}
-	if retTy.Size > 16 {
-		// Large struct: caller passed hidden pointer (sretBuf set by the
-		// call-site builder); value lives there.
+	if retTy.Size > 16 && sretBuf != nil {
+		// Memory-class return: caller passed hidden pointer; value lives there.
 		return SVal{Kind: KMem, Type: retTy, Mem: *sretBuf}
 	}
 	if retTy.IsFloat {
@@ -1217,7 +1216,7 @@ func (f *funcState) emitPrologue() {
 		// Allocate the pointer slot and the struct home here; homing
 		// and the copy happen in the home pass below (after the first
 		// reservation), so nothing executes below a reserved RSP.
-		if p.Type.Size > 16 && !p.Type.IsPtr && !p.Type.IsFloat && !p.Type.IsVoid {
+		if p.Type.Size > 32 && !p.Type.IsPtr && !p.Type.IsFloat && !p.Type.IsVoid {
 			p.Offset = f.allocSlot(8) // pointer home (filled below)
 			p.homedByAddr = true
 			// Full-struct home for the copy target.
@@ -1814,6 +1813,21 @@ func isLargeStructSp(ty CType) bool {
 	return !ty.IsFloat && !ty.IsPtr && !ty.IsVoid && ty.Size > 16
 }
 
+// spRegStructSp reports whether a 17-32 byte integer-only struct can use the
+// Sea-internal register ABI instead of hidden pointer/memory class. External
+// calls still use SysV, so only TU-defined targets take this path.
+func spRegStructSp(ty CType, sp *SPass) bool {
+	if ty.IsFloat || ty.IsPtr || ty.IsVoid || ty.Size < 17 || ty.Size > 32 {
+		return false
+	}
+	for _, cls := range spChunkClasses(sp, ty.Name) {
+		if cls != "int" {
+			return false
+		}
+	}
+	return true
+}
+
 // typeOfNode resolves an expression node's DataType spelling.
 func (s *SPass) typeOfNode(n *ASTNode) (CType, bool) {
 	if n == nil {
@@ -1927,7 +1941,7 @@ func (f *funcState) genFunction(fn *ASTNode) (err error) {
 		retTy = CType{Name: "int", Size: 4, Signed: true}
 	}
 	f.retTy = retTy
-	f.sret = isLargeStructSp(retTy)
+	f.sret = isLargeStructSp(retTy) && !spRegStructSp(retTy, f.sp)
 	if f.sret {
 		f.sretAliasName = spSretAliasName(fn)
 	}

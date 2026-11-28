@@ -721,6 +721,22 @@ func (f *funcState) spStmtReturn(n *ASTNode) error {
 		if m.Reg != 0 {
 			f.encMovXMMReg(0, m.Reg)
 		}
+	case f.retTy.Size > 16 && spRegStructSp(f.retTy, f.sp):
+		if v.Kind != KMem {
+			return unsupported("register struct return value", n)
+		}
+		lt := CType{Name: "long", Size: 8, Signed: true}
+		off := 0
+		for _, reg := range []int{REG_RAX, REG_RDX, REG_RCX, REG_R8} {
+			if off >= f.retTy.Size {
+				break
+			}
+			a := v.Mem
+			a.Disp += off
+			a.Size = 8
+			f.encMovRegMem(reg, a, lt)
+			off += 8
+		}
 	case f.retTy.Size > 8 && exIsStructTy(f.retTy, f.sp):
 		// 9-16-byte struct: SysV returns the two eightbytes in RAX:RDX.
 		// `v` is a KMem (struct local) from exIdentifier; load both halves.
