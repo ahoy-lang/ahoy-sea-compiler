@@ -245,6 +245,14 @@ func fnTUDigest(s *SPass, funcs []*ASTNode) uint64 {
 		if g == nil {
 			continue
 		}
+		// Static locals are mangled into __sps_* symbols while emitting a
+		// function body. They are discovered only when that body is parsed,
+		// so including them changes the TU digest when the parser skips
+		// cached bodies. The owning function's token hash already covers
+		// those declarations.
+		if strings.HasPrefix(n, "__sps_") {
+			continue
+		}
 		h.str("global")
 		h.str(n)
 		h.str(g.Type)
