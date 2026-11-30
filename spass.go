@@ -36,7 +36,7 @@
 //	func (s *SPass) genDataInit(sym string, n *ASTNode)   // MEM (global inits)
 //	SVal helpers here: s.imm, s.spillAll, s.store, s.load,
 //	  s.materialize, s.emitCall, s.strLit, s.floatConst.
-package main
+package sea
 
 import (
 	"crypto/sha256"

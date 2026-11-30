@@ -7,7 +7,7 @@
 //
 // O0 spill discipline: every statement boundary calls spillAll() (currently
 // a no-op hook; the calls mark the choke points for a future -O1).
-package main
+package sea
 
 import (
 	"fmt"

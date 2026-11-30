@@ -1,4 +1,4 @@
-package main
+package sea
 
 // Driver for .ahoy inputs: in-memory C bridge + optional incremental cache.
 // .c inputs keep the original runCompiler path untouched.

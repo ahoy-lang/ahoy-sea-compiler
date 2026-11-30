@@ -1,4 +1,4 @@
-package main
+package sea
 
 import (
 	"fmt"
@@ -747,6 +747,20 @@ func (p *Parser) isTypeName() bool {
 	}
 	_, isTypedef := p.typedefs[p.current().Lexeme]
 	return isTypedef
+}
+
+// pointerTypeNameAhead reports the shape `(Name*)` or `(Name**)` where Name is
+// a typedef from a skipped header. It is unambiguous: an identifier followed
+// by one or more stars and a closing parenthesis cannot be an expression.
+func (p *Parser) pointerTypeNameAhead() bool {
+	if !p.match1(IDENTIFIER) {
+		return false
+	}
+	j := p.pos + 1
+	for j < len(p.tokens) && p.tokens[j].Type == STAR {
+		j++
+	}
+	return j > p.pos+1 && j < len(p.tokens) && p.tokens[j].Type == RPAREN
 }
 
 // getTypeSize returns the size in bytes of a type
@@ -4025,7 +4039,7 @@ func (p *Parser) parsePrimary() (*ASTNode, error) {
 
 		// Try to parse as a type
 		var sizeVal int
-		if (p.match1(INT) || p.match1(CHAR_KW) || p.match1(VOID) || p.match1(FLOAT) || p.match1(DOUBLE) || p.match1(STRUCT) || p.match1(UNION) || p.match1(UNSIGNED) || p.match1(SIGNED) || p.match1(LONG) || p.match1(SHORT)) || p.isTypeName() {
+		if (p.match1(INT) || p.match1(CHAR_KW) || p.match1(VOID) || p.match1(FLOAT) || p.match1(DOUBLE) || p.match1(STRUCT) || p.match1(UNION) || p.match1(UNSIGNED) || p.match1(SIGNED) || p.match1(LONG) || p.match1(SHORT)) || p.isTypeName() || p.pointerTypeNameAhead() {
 			// Type
 			typeName := p.parseType()
 			sizeVal = p.getTypeSize(typeName)
@@ -4225,22 +4239,17 @@ func (p *Parser) parsePrimary() (*ASTNode, error) {
 		} else if p.match2(STRUCT, UNION) {
 			// struct/union is definitely a type
 			isCast = true
-		} else if p.isTypeName() {
-			// It's a typedef - need to check if it's being used as a type or variable
-			// Heuristic: if next token after identifier is * or ), it's likely a cast
-			// (TypeName*) expr   -> cast
-			// (TypeName) expr    -> could be cast or paren expr
-			// (varname + 1)      -> paren expr
-
-			// Peek ahead: after the identifier, what comes next?
-			if p.pos+1 < len(p.tokens) {
+		} else if p.match1(IDENTIFIER) {
+			// A pointer cast to a typedef from a skipped header, e.g.
+			// `(SDL_GPUTexture**)calloc(...)`, is unambiguous.
+			if p.pointerTypeNameAhead() {
+				isCast = true
+			}
+			if p.isTypeName() && p.pos+1 < len(p.tokens) {
 				nextToken := p.tokens[p.pos+1]
 				if nextToken.Type == STAR || nextToken.Type == RPAREN || nextToken.Type == LBRACKET {
-					// (TypeName*), (TypeName), or an array compound literal
-					// such as (intptr_t[]){...}.
 					isCast = true
 				} else if nextToken.Type == LPAREN && p.pos+2 < len(p.tokens) && p.tokens[p.pos+2].Type == STAR {
-					// (TypeName (*)(...)) - function-pointer cast
 					isCast = true
 				}
 			}

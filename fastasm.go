@@ -18,7 +18,7 @@
 //     a global/undefined/COMMON symbol emits R_X86_64_PLT32.
 //   - Numeric literals follow GAS rules: 0x hex, 0b binary, leading-0
 //     octal, otherwise decimal.
-package main
+package sea
 
 import (
 	"fmt"

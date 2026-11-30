@@ -16,7 +16,7 @@ if [ "$(go env GOARCH)" = amd64 ] && [ -z "${GOAMD64:-}" ]; then
 fi
 
 echo "building ccompiler with GOAMD64=${GOAMD64:-$level}"
-GOAMD64="${GOAMD64:-$level}" go build -o ccompiler .
+GOAMD64="${GOAMD64:-$level}" go build -o ccompiler ./cmd/ccompiler
 
 # Optionally install Bell's shared precompiled header next to the compiler.
 # This stores only preprocessed preamble/macro state; every program body and

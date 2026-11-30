@@ -11,7 +11,7 @@
 // The point of this backend is to measure whether skipping AST construction
 // helps compile speed, while keeping the AST path available via the toggle.
 
-package main
+package sea
 
 import (
 	"errors"

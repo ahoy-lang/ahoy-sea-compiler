@@ -12,7 +12,7 @@
 // printf), statement expressions, casts, pointer arithmetic, pre/post
 // inc/dec, logical/bitwise not, unary minus, float ops and comparisons
 // (incl. NaN), assignment chains and compound assignment, globals.
-package main
+package sea
 
 import (
 	"os/exec"

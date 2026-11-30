@@ -1,4 +1,4 @@
-package main
+package sea
 
 // Single-pass statement codegen tests (STMT agent).
 //

@@ -1,4 +1,4 @@
-package main
+package sea
 
 // Content-addressed incremental cache for .ahoy builds.
 //

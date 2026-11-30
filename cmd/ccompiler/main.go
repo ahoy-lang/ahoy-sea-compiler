@@ -1,6 +1,7 @@
 package main
 
 import (
+	sea "ccompiler"
 	"errors"
 	"os"
 	"runtime/debug"
@@ -108,5 +109,5 @@ func init() {
 }
 
 func main() {
-	runCompiler()
+	sea.RunCLI()
 }

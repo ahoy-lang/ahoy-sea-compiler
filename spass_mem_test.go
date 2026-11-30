@@ -12,7 +12,7 @@
 //     exit code compared with the expected value. Anything that fails
 //     with "spass: unsupported" (a STMT/EXPR stub) skips instead of
 //     failing, so `go test` stays green while the backend is composed.
-package main
+package sea
 
 import (
 	"os"

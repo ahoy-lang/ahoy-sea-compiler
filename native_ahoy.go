@@ -1,4 +1,4 @@
-package main
+package sea
 
 // Optional Phase 2 backend: a native fast path for a small, clearly bounded
 // subset of Ahoy. It lowers the ahoy/pkg AST directly into sea's C AST and

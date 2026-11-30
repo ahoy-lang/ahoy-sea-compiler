@@ -1,4 +1,4 @@
-package main
+package sea
 
 // elfinp.go: parsers for ELF64 objects and GNU ar archives, the input
 // half of the in-process linker (see linker.go for the plan). Adding

@@ -1,4 +1,4 @@
-package main
+package sea
 
 // In-memory .ahoy bridge: ask ahoy-bin for one unity C translation unit and
 // its build manifest, then feed that string straight into the existing sea

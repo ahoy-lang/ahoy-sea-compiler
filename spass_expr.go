@@ -23,7 +23,7 @@
 //	store() KMem materialization, genFunction error return, encMovMemImm
 //	RIP addend + imm16 size, float compare/branch zero-basis, JP opcode,
 //	REX for 8-bit regs, XMM REX-field and prefix-order fixes.
-package main
+package sea
 
 import (
 	"strings"

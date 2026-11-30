@@ -4,7 +4,7 @@
 // the result links cleanly with GNU ld. Relocations that reference a
 // section (static-local RIP references and `.quad . + 8`) use the section
 // symbol; all others reference the target symbol directly.
-package main
+package sea
 
 import (
 	"fmt"

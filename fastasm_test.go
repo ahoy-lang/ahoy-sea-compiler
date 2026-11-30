@@ -1,6 +1,6 @@
 // fastasm_test validates the in-process assembler against GNU as:
 // .text bytes must match exactly, and the object must link with GNU ld.
-package main
+package sea
 
 import (
 	"bytes"

@@ -6,7 +6,7 @@
 // in funcState and patched at function end (locals) or TU merge (globals).
 //
 // Codegen emits a canonical subset only (we control the generator).
-package main
+package sea
 
 import (
 	"fmt"

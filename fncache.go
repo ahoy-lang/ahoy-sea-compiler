@@ -7,7 +7,7 @@
 // a TU digest of everything that affects all functions (struct layouts,
 // typedefs, enums, global symbols, function signatures) and a hash of the
 // compiler binary itself.
-package main
+package sea
 
 import (
 	"bufio"

@@ -28,7 +28,7 @@
 //   - Identifier/locale type spellings may carry "[N]" suffixes or be
 //     bare element types; dims recovery order: MemNoteArray side table,
 //     bracket suffixes, single-dim fallback.
-package main
+package sea
 
 import (
 	"fmt"

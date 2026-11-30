@@ -1,4 +1,4 @@
-package main
+package sea
 
 // Incremental cache for plain .c inputs.
 //

@@ -1,10 +1,8 @@
-package main
+package sea
 
 import (
-	"os"
 	"strconv"
 	"sync"
-	"syscall"
 )
 
 // Crash progress file, shared format with ahoy-sea-ahoy's src/sea.c.
@@ -49,37 +47,6 @@ var progress progressState
 // and never changes afterwards, so hot loops can skip the mutex entirely when
 // SEA_PROGRESS_FILE is not in use.
 var progressActive bool
-
-func progressOpen(path string) {
-	if path == "" {
-		return
-	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if err := f.Truncate(progressFileLen); err != nil {
-		return
-	}
-	data, err := syscall.Mmap(int(f.Fd()), 0, progressFileLen,
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-	if err != nil {
-		return
-	}
-	progress.mu.Lock()
-	progress.data = data
-	progress.file = ""
-	progress.phase = "startup"
-	progress.line = 0
-	progress.frames = progress.frames[:0]
-	progress.overflow = 0
-	progress.lineUsed = 0
-	progress.renderHeaderLocked()
-	progress.renderLineLocked()
-	progress.mu.Unlock()
-	progressActive = true
-}
 
 func (p *progressState) renderHeaderLocked() {
 	if p.data == nil {

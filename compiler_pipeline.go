@@ -1,4 +1,4 @@
-package main
+package sea
 
 import (
 	"errors"
@@ -55,6 +55,9 @@ type CompilerPipeline struct {
 }
 
 type CompilerOptions struct {
+	// SourceFile is the virtual path used to resolve relative #include
+	// directives. Library callers pass a path even when source is a string.
+	SourceFile        string
 	OptimizationLevel int
 	DebugInfo         bool
 	Verbose           bool
@@ -106,8 +109,9 @@ type CompilerOptions struct {
 
 func NewCompilerPipeline(source string, options CompilerOptions) *CompilerPipeline {
 	return &CompilerPipeline{
-		source:  source,
-		options: options,
+		source:     source,
+		sourceFile: options.SourceFile,
+		options:    options,
 	}
 }
 
