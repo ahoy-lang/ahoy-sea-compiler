@@ -2377,6 +2377,11 @@ func exIndirectRetType(sp *SPass, spelling string) (CType, bool) {
 	if t == "" {
 		return CType{}, false
 	}
+	// Function-pointer typedefs are stored as `ReturnType*`; resolve the
+	// alias so large-struct returns get the correct sret treatment.
+	if aliased, ok := sp.typedefs[t]; ok {
+		t = strings.TrimSpace(aliased)
+	}
 	if strings.HasSuffix(t, "*") {
 		if ty, ok := ctypeOf(strings.TrimSpace(strings.TrimSuffix(t, "*")), sp); ok {
 			return ty, true

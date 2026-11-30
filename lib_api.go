@@ -34,6 +34,8 @@ type Options struct {
 	Verbose      bool
 	// NoDefaultRaylib suppresses the CLI's historical implicit -lraylib.
 	NoDefaultRaylib bool
+	// Libraries are passed verbatim to the linker (e.g. absolute .a paths).
+	Libraries []string
 }
 
 // CompileToExecutable compiles source to a native executable at output.
@@ -48,14 +50,17 @@ func CompileToExecutable(source, output string, opts Options) error {
 	}
 
 	co := CompilerOptions{
-		SourceFile:      opts.SourceFile,
-		IncludePaths:    opts.IncludePaths,
-		Defines:         opts.Defines,
-		UseFastAsm:      true,
-		SinglePass:      opts.SinglePass,
-		TokenPass:       opts.TokenPass,
-		Verbose:         opts.Verbose,
-		NoDefaultRaylib: opts.NoDefaultRaylib,
+		SourceFile:       opts.SourceFile,
+		IncludePaths:     opts.IncludePaths,
+		Defines:          opts.Defines,
+		UseFastAsm:       true,
+		SinglePass:       opts.SinglePass,
+		TokenPass:        opts.TokenPass,
+		Verbose:          opts.Verbose,
+		NoDefaultRaylib:  opts.NoDefaultRaylib,
+		LibraryFlags:     opts.Libraries,
+		NoParallelSelect: os.Getenv("SEA_NO_PARALLEL_SELECT") != "",
+		NoParallelEmit:   os.Getenv("SEA_NO_PARALLEL_EMIT") != "",
 	}
 	cp := NewCompilerPipeline(source, co)
 	cp.outputFile = output

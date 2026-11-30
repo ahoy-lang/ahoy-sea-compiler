@@ -1528,7 +1528,10 @@ func (p *Parser) parseTypedefDecl() error {
 			}
 			return nil
 		}
-		p.typedefs[aliasName] = "void*"
+		// Keep the pointed-to return type: an indirect call must know it to
+		// allocate the hidden sret buffer for a large struct result. The
+		// trailing star also makes ctypeOf size the typedef as a pointer.
+		p.typedefs[aliasName] = existingType + "*"
 		if p.match1(SEMICOLON) {
 			p.step()
 		}
@@ -4597,6 +4600,16 @@ func (p *Parser) parseCompoundLiteral(typeName string) (*ASTNode, error) {
 	}
 	p.step()
 
+	// `(struct Name*){ 0 }` is a scalar compound literal (pointer), not an
+	// aggregate. Represent it as a cast of its single initializer so the
+	// backend does not look up a struct literally named "Name*".
+	if strings.HasSuffix(strings.TrimSpace(resolvedType), "*") && len(initValues) == 1 {
+		return p.newNode(ASTNode{
+			Type:     NodeCast,
+			DataType: resolvedType,
+			Children: initValues,
+		}), nil
+	}
 	node := p.newNode(ASTNode{
 		Type:       NodeCompoundLiteral,
 		DataType:   resolvedType,
