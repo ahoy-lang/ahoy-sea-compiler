@@ -1,4 +1,42 @@
-# Sea compiler speed work (2026-10-18)
+# Sea compiler speed work
+
+## Current cold-editor numbers (2026-11-30)
+
+The historical figures below are from the 2026-10-18 multi-pass pipeline. The
+current default path uses `-single-pass` plus the shared header cache, so they
+no longer describe a cold build. Measured on this machine from `bell/` with a
+fresh `XDG_CACHE_HOME` and `AHOY_SEA_NOCACHE=1` (forces the C compile; the
+editor then runs 40 frames):
+
+```sh
+cd bell
+rm -rf /tmp/sea-cold && mkdir /tmp/sea-cold
+XDG_CACHE_HOME=/tmp/sea-cold AHOY_SEA_NOCACHE=1 SEA_NO_HEADER_CACHE=1 \
+  ./run.sh -sea shot editor       # Time: 444.6ms (true cold, no header cache)
+XDG_CACHE_HOME=/tmp/sea-cold AHOY_SEA_NOCACHE=1 \
+  ./run.sh -sea shot editor       # Time: 299.9ms, then 290.4ms (header cache)
+XDG_CACHE_HOME=/tmp/tcc-cold ./run.sh shot editor
+                                  # tcc debug: 277.1ms, total: 575.9ms
+```
+
+The sea path compiles a 9.7 MB unity (`output/bell_unity.c`, 162k lines); the
+TCC path compiles `output/bell.c` plus the same inlined engine headers. Both
+preprocess roughly the same C text, so these are comparable cold workloads.
+
+**Conclusion:** a cold `-sea` editor compile is now ~290-445 ms versus ~277 ms
+for TCC — essentially the same order, not the ~10x gap implied by the old
+notes. With the wrapper's content-addressed exe cache a warm `-sea` build is a
+~5 ms copy, and `SEA_FNCACHE` reuses machine code for unchanged functions on a
+source edit.
+
+The same runs also resolve the old `bell/docs/review_2026-10-20.md` concern that
+the sea build died in `stb_truetype`: `-sea shot editor` now completes with
+`preview target 1100 x 640` and `editor closed after 40 frames`, matching the
+TCC-built editor. That review is a dated snapshot, not current status.
+
+The figures below are retained as the history of the phase-timing work.
+
+## Historical: 2026-10-18 session
 
 Target: tcc compiles the bell editor TU (`bell/output/main.c`) in ~135ms.
 Start: sea took ~4.2s end to end. Now: ~2.5s (6.1MB TU) / ~1.5s (3MB TU).
