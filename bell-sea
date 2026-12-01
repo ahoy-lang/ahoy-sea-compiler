@@ -205,6 +205,13 @@ echo "sea compiler: compiling $compile_c ..."
 # are reported below. Removed after a successful or failed run.
 progress_file="$(mktemp "${TMPDIR:-/tmp}/sea-compiler-progress.XXXXXX" 2>/dev/null || true)"
 
+# Build and reuse the compiler's shared-preamble cache (header expansion is
+# ~146ms of a cold bell C compile; with the cache it is skipped entirely).
+# The cache key covers defines/flags/include paths and header deps are
+# revalidated on every run, so edits still miss correctly. Opt out with
+# SEA_NO_HEADER_CACHE=1.
+export SEA_HEADER_CACHE_BUILD=1
+
 set +e
 SEA_PROGRESS_FILE="$progress_file" "$sea" "$compile_c" -o "$out_bin" \
     "${sea_backend_flags[@]}" \

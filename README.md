@@ -18,6 +18,16 @@ sea compiler:   included from: output/bell_unity.c:65
 
 `bell-sea` enables this automatically and removes the temp file afterwards.
 
+## Bell build caches
+
+`bell-sea` enables the compiler's shared-preamble (header) cache by setting
+`SEA_HEADER_CACHE_BUILD=1`. Header expansion is ~146 ms of a cold bell C
+compile; after the first build it is restored from the cache. The key covers
+defines, flags and include paths, and header dependencies are revalidated on
+every run, so edits still invalidate correctly. Disable with
+`SEA_NO_HEADER_CACHE=1`. On the editor unity this takes the reported compile
+time from ~445 ms to ~303 ms with no output difference.
+
 ## 🚀 Quick Start
 
 ```bash

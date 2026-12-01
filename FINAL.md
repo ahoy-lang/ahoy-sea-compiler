@@ -27,7 +27,7 @@ $ ./ccompiler test.c
 
 $ cat /tmp/output.s
     .globl add
-    .type add, @function
+    @function
 add:
     pushq %rbp
     movq %rsp, %rbp
