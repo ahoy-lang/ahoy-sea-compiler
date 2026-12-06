@@ -70,19 +70,19 @@ func (ce *CodeEmitter) emitImmToReg64(value, dstReg string) {
 
 // Code emitter - generates x86-64 assembly from IR
 type CodeEmitter struct {
-	output       strings.Builder
-	dataSection  strings.Builder
-	bssSection   strings.Builder
+	output        strings.Builder
+	dataSection   *strings.Builder
+	bssSection    strings.Builder
 	rodataSection strings.Builder
-	
+
 	instructions []*IRInstruction
 	stringLits   map[string]string
 	globalVars   map[string]*Symbol
 	structDefs   map[string]*StructDef
-	localFuncs   map[string]bool // static/inline-only: emit without .globl
-	floatLits    map[string]string  // label -> double literal value
-	float32Lits  map[string]string  // label -> single-precision literal value
-	
+	localFuncs   map[string]bool   // static/inline-only: emit without .globl
+	floatLits    map[string]string // label -> double literal value
+	float32Lits  map[string]string // label -> single-precision literal value
+
 	currentFunc   string
 	stackSize     int
 	usedRegisters []int
@@ -92,9 +92,9 @@ type CodeEmitter struct {
 	// same pointers are formatted repeatedly (each IR operand is read 2-4x
 	// across width checks, mem checks and the final write), so this cuts
 	// ~2x redundant Sprintf/Contains work out of code emission.
-	opFmtCache    map[*Operand]opFmt
-	opFmtHits     int
-	opFmtMisses   int
+	opFmtCache  map[*Operand]opFmt
+	opFmtHits   int
+	opFmtMisses int
 	// Leaf-operand value caches: distinct *Operand pointers with identical
 	// content (e.g. every "mem -8" in the TU) used to each miss opFmtCache
 	// and allocate an identical string (~37% of formats). These share one
@@ -107,17 +107,17 @@ type CodeEmitter struct {
 	// Labels and default-kind operands need no cache (identity/constant).
 	// Recursive operands (array/ptr with IndexTemp, 32-bit ptr with
 	// SourcePtr) stay on the pointer path.
-	offCache      map[offKey]string
-	immCache      map[string]string
-	globCache     map[globKey]string
+	offCache  map[offKey]string
+	immCache  map[string]string
+	globCache map[globKey]string
 
-	labelCounter  int
-	floatCounter  int
+	labelCounter int
+	floatCounter int
 
 	// floatOrder records float-literal labels (.FCn/.FSn) in creation
 	// order. Map iteration is nondeterministic, so the parallel merge
 	// replays this order to renumber deterministically.
-	floatOrder    []string
+	floatOrder []string
 }
 
 // opFmt holds memoized 64-bit and 32-bit renderings of one operand.
@@ -176,20 +176,20 @@ func offCacheable(op *Operand) bool {
 	return false
 }
 
-
 func NewCodeEmitter(instructions []*IRInstruction, stringLits map[string]string, globalVars map[string]*Symbol, structDefs map[string]*StructDef, localFuncs map[string]bool) *CodeEmitter {
 	return &CodeEmitter{
-		instructions:  instructions,
-		stringLits:    stringLits,
-		globalVars:    globalVars,
-		structDefs:    structDefs,
-		localFuncs:    localFuncs,
-		floatLits:     make(map[string]string),
-		float32Lits:   make(map[string]string),
-		opFmtCache:    make(map[*Operand]opFmt, 512),
-		offCache:      make(map[offKey]string, 8192),
-		immCache:      make(map[string]string, 2048),
-		globCache:     make(map[globKey]string, 8192),
+		dataSection:  &strings.Builder{},
+		instructions: instructions,
+		stringLits:   stringLits,
+		globalVars:   globalVars,
+		structDefs:   structDefs,
+		localFuncs:   localFuncs,
+		floatLits:    make(map[string]string),
+		float32Lits:  make(map[string]string),
+		opFmtCache:   make(map[*Operand]opFmt, 512),
+		offCache:     make(map[offKey]string, 8192),
+		immCache:     make(map[string]string, 2048),
+		globCache:    make(map[globKey]string, 8192),
 	}
 }
 
@@ -212,15 +212,15 @@ func (ce *CodeEmitter) emitDataSection() {
 	if len(ce.stringLits) == 0 && len(ce.floatLits) == 0 && len(ce.float32Lits) == 0 {
 		return
 	}
-	
+
 	ce.rodataSection.WriteString("    .section .rodata\n")
-	
+
 	// Emit string literals
 	for label, str := range ce.stringLits {
 		ce.rodataSection.WriteString(fmt.Sprintf("%s:\n", label))
 		ce.rodataSection.WriteString(fmt.Sprintf("    .string \"%s\"\n", escapeString(str)))
 	}
-	
+
 	// Emit float literals
 	for label, value := range ce.floatLits {
 		ce.rodataSection.WriteString(fmt.Sprintf("    .align 8\n"))
@@ -248,19 +248,28 @@ func (ce *CodeEmitter) emitBssSection() {
 			continue
 		}
 		// Initialized globals go to .data (BSS would zero them).
+		// Emit into a staging buffer: the data helpers write a header before
+		// discovering an unfoldable member, and a partial label followed by
+		// the .comm fallback defines the symbol twice (GNU as error on
+		// nested box3d constants such as b3Transform_identity).
 		if sym.Init != nil {
+			stage := &strings.Builder{}
+			saved := ce.dataSection
+			ce.dataSection = stage
+			emitted := false
 			if sym.Init.Type == NodeCompoundLiteral && sym.ArraySize > 0 {
-				if ce.emitDataArray(name, sym, sym.Init) {
-					continue
-				}
+				emitted = ce.emitDataArray(name, sym, sym.Init)
 			} else if sym.ArraySize == 0 {
 				if sym.Init.Type == NodeCompoundLiteral {
-					if ce.emitDataStruct(name, sym, sym.Init) {
-						continue
-					}
-				} else if ce.emitDataGlobal(name, sym) {
-					continue
+					emitted = ce.emitDataStruct(name, sym, sym.Init)
+				} else {
+					emitted = ce.emitDataGlobal(name, sym)
 				}
+			}
+			ce.dataSection = saved
+			if emitted {
+				saved.WriteString(stage.String())
+				continue
 			}
 		}
 		ce.bssSection.WriteString(fmt.Sprintf("    .comm %s,%d,%d\n", name, sym.Size, sym.Size))
@@ -624,16 +633,16 @@ func (ce *CodeEmitter) constInitValue(node *ASTNode, sym *Symbol) (string, strin
 
 func (ce *CodeEmitter) emitTextSection() {
 	ce.output.WriteString("    .text\n")
-	
-	debug := false  // Disable debug
+
+	debug := false // Disable debug
 	i := 0
 	for i < len(ce.instructions) {
 		instr := ce.instructions[i]
-		
+
 		if debug {
 			fmt.Printf("DEBUG emitTextSection: i=%d, op=%d, label=%v\n", i, instr.Op, instr.Dst)
 		}
-		
+
 		if instr.Op == OpLabel {
 			// Check if this is a function start
 			if ce.isFunctionLabel(instr.Dst.Value) {
@@ -650,7 +659,7 @@ func (ce *CodeEmitter) emitTextSection() {
 				ce.emitLabel(instr.Dst.Value)
 			}
 		}
-		
+
 		i++
 	}
 }
@@ -669,13 +678,13 @@ func (ce *CodeEmitter) isFunctionLabel(label string) bool {
 // concurrent worker reads need no locks.
 func (ce *CodeEmitter) cloneForEmit(instrs []*IRInstruction) *CodeEmitter {
 	clone := &CodeEmitter{
-		instructions:  instrs,
-		stringLits:    ce.stringLits,
-		globalVars:    ce.globalVars,
-		structDefs:    ce.structDefs,
-		localFuncs:    ce.localFuncs,
-		floatLits:     make(map[string]string),
-		float32Lits:   make(map[string]string),
+		instructions: instrs,
+		stringLits:   ce.stringLits,
+		globalVars:   ce.globalVars,
+		structDefs:   ce.structDefs,
+		localFuncs:   ce.localFuncs,
+		floatLits:    make(map[string]string),
+		float32Lits:  make(map[string]string),
 		// Caches grow lazily: a worker handles ONE function whose unique
 		// operand set is tiny; presizing here zeroed ~24KB of buckets per
 		// function (~300MB on 12K-function TUs).
@@ -909,7 +918,7 @@ func (ce *CodeEmitter) EmitParallel() string {
 
 func (ce *CodeEmitter) emitFunction(name string, startIdx *int, frameMax int) {
 	ce.currentFunc = name
-	
+
 	// Emit function header (local linkage for static/inline-only defs so
 	// headers can't multiply-define them at link time).
 	if !ce.localFuncs[name] {
@@ -922,7 +931,7 @@ func (ce *CodeEmitter) emitFunction(name string, startIdx *int, frameMax int) {
 	ce.output.WriteString(", @function\n")
 	ce.output.WriteString(name)
 	ce.output.WriteString(":\n")
-	
+
 	// Prologue
 	ce.output.WriteString("    pushq %rbp\n")
 	ce.output.WriteString("    movq %rsp, %rbp\n")
@@ -954,18 +963,18 @@ func (ce *CodeEmitter) emitFunction(name string, startIdx *int, frameMax int) {
 		ce.output.WriteString(strconv.Itoa(ce.stackSize))
 		ce.output.WriteString(", %rsp\n")
 	}
-	
+
 	// Process function body
 	*startIdx++
 	for *startIdx < len(ce.instructions) {
 		instr := ce.instructions[*startIdx]
-		
+
 		if instr.Op == OpLabel && ce.isFunctionLabel(instr.Dst.Value) {
 			// Next function
 			*startIdx--
 			break
 		}
-		
+
 		if instr.Op == OpRet {
 			// Return mid-function (e.g. early return in a loop): emit the
 			// epilogue but KEEP GOING. Breaking here dropped everything
@@ -977,11 +986,11 @@ func (ce *CodeEmitter) emitFunction(name string, startIdx *int, frameMax int) {
 			*startIdx++
 			continue
 		}
-		
+
 		ce.emitInstruction(instr)
 		*startIdx++
 	}
-	
+
 	ce.output.WriteString("    .size ")
 	ce.output.WriteString(name)
 	ce.output.WriteString(", .-")
@@ -1038,7 +1047,7 @@ func (ce *CodeEmitter) savedRegList() []string {
 
 func (ce *CodeEmitter) emitRegisterSaves() {
 	calleeSaved := []int{RBX, R12, R13, R14, R15}
-	
+
 	for _, reg := range calleeSaved {
 		for _, usedReg := range ce.usedRegisters {
 			if reg == usedReg {
@@ -1052,7 +1061,7 @@ func (ce *CodeEmitter) emitRegisterSaves() {
 
 func (ce *CodeEmitter) emitRegisterRestores() {
 	calleeSaved := []int{R15, R14, R13, R12, RBX}
-	
+
 	for _, reg := range calleeSaved {
 		for _, usedReg := range ce.usedRegisters {
 			if reg == usedReg {
@@ -1070,7 +1079,7 @@ func (ce *CodeEmitter) emitReturn() {
 	n := len(ce.savedRegList())
 	if n > 0 {
 		ce.output.WriteString("    leaq -")
-		ce.output.WriteString(strconv.Itoa(n*8))
+		ce.output.WriteString(strconv.Itoa(n * 8))
 		ce.output.WriteString("(%rbp), %rsp\n")
 	}
 	ce.emitRegisterRestores()
@@ -1088,41 +1097,41 @@ func (ce *CodeEmitter) emitInstruction(instr *IRInstruction) {
 	switch instr.Op {
 	case OpNop:
 		ce.output.WriteString("    nop\n")
-		
+
 	case OpMov:
 		ce.emitMov(instr.Dst, instr.Src1)
-	
+
 	case OpMovFloat:
 		ce.emitMovFloat(instr.Dst, instr.Src1)
-		
+
 	case OpAdd:
 		ce.emitBinaryOp("addq", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpSub:
 		ce.emitBinaryOp("subq", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpMul:
 		ce.emitMul(instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpDiv:
 		ce.emitDiv(instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpMod:
 		ce.emitMod(instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpNeg:
 		ce.emitMov(instr.Dst, instr.Src1)
 		ce.lineA("negq", ce.formatOperand(instr.Dst))
-		
+
 	case OpAnd:
 		ce.emitBinaryOp("andq", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpOr:
 		ce.emitBinaryOp("orq", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpXor:
 		ce.emitBinaryOp("xorq", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpNot:
 		ce.emitMov(instr.Dst, instr.Src1)
 		dstStr := ce.formatOperand(instr.Dst)
@@ -1139,34 +1148,34 @@ func (ce *CodeEmitter) emitInstruction(instr *IRInstruction) {
 			ce.output.WriteString(dstStr)
 			ce.output.WriteString("\n")
 		}
-		
+
 	case OpShl:
 		ce.emitShift("salq", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpShr:
 		ce.emitShift("sarq", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpEq:
 		ce.emitComparison("sete", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpNe:
 		ce.emitComparison("setne", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpLt:
 		ce.emitComparison("setl", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpLe:
 		ce.emitComparison("setle", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpGt:
 		ce.emitComparison("setg", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpGe:
 		ce.emitComparison("setge", instr.Dst, instr.Src1, instr.Src2)
-		
+
 	case OpLoad:
 		ce.emitLoad(instr.Dst, instr.Src1)
-		
+
 	case OpLoadAddr:
 		// Load address of variable/memory location. Dst may be spilled
 		// to memory (linear-scan); lea needs a reg dst, so bounce via
@@ -1179,7 +1188,7 @@ func (ce *CodeEmitter) emitInstruction(instr *IRInstruction) {
 			// RAX is emitter scratch (never holds temps).
 			leaDst = "%rax"
 		}
-		
+
 		if src1.Type == "var" {
 			if src1.IsGlobal {
 				ce.output.WriteString("    leaq ")
@@ -1246,16 +1255,16 @@ func (ce *CodeEmitter) emitInstruction(instr *IRInstruction) {
 		if dstIsMem {
 			ce.line2("movq", "%rax", dstStr)
 		}
-		
+
 	case OpStore:
 		ce.emitStore(instr.Dst, instr.Src1)
-		
+
 	case OpCall:
 		ce.emitCall(instr)
-		
+
 	case OpJmp:
 		ce.lineA("jmp", instr.Dst.Value)
-		
+
 	case OpJz:
 		src1Str := ce.formatOperand(instr.Src1)
 		if instr.Src1.Type == "imm" {
@@ -1269,7 +1278,7 @@ func (ce *CodeEmitter) emitInstruction(instr *IRInstruction) {
 			ce.line2("testq", src1Str, src1Str)
 		}
 		ce.lineA("jz", instr.Dst.Value)
-		
+
 	case OpJnz:
 		src1Str := ce.formatOperand(instr.Src1)
 		if instr.Src1.Type == "imm" {
@@ -1282,19 +1291,19 @@ func (ce *CodeEmitter) emitInstruction(instr *IRInstruction) {
 			ce.line2("testq", src1Str, src1Str)
 		}
 		ce.lineA("jnz", instr.Dst.Value)
-		
+
 	case OpLabel:
 		ce.emitLabel(instr.Dst.Value)
-		
+
 	case OpParam:
 		// Parameters handled in OpCall
-		
+
 	case OpPush:
 		ce.lineA("pushq", ce.formatOperand(instr.Src1))
-		
+
 	case OpPop:
 		ce.lineA("popq", ce.formatOperand(instr.Dst))
-		
+
 	case OpSetArg:
 		// Special handling for setting up function arguments
 		// This bypasses the register allocator to avoid conflicts
@@ -1571,7 +1580,7 @@ func (ce *CodeEmitter) emitMov(dst, src *Operand) {
 
 	dstStr := ce.formatOperand(dst)
 	srcStr := ce.formatOperand(src)
-	
+
 	// Handle floating point immediate values (width-correct: float literals
 	// materialize as single-precision bits, doubles via .rodata).
 	if src.Type == "imm" && isFloatSpelling(src.Value) {
@@ -1618,7 +1627,7 @@ func (ce *CodeEmitter) emitMov(dst, src *Operand) {
 		}
 		return
 	}
-	
+
 	// Handle label (string literals, addresses) - use leaq
 	if src.Type == "label" {
 		dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
@@ -1636,29 +1645,29 @@ func (ce *CodeEmitter) emitMov(dst, src *Operand) {
 		}
 		return
 	}
-	
+
 	// Determine if we need 32-bit mov based on DataType (only for integer types)
 	use32Bit := false
-	if (src.DataType == "int" || src.DataType == "unsigned int" || src.DataType == "unsigned" || 
-	    dst.DataType == "int" || dst.DataType == "unsigned int" || dst.DataType == "unsigned" ||
-	    strings.HasPrefix(src.DataType, "enum ") || strings.HasPrefix(dst.DataType, "enum ")) &&
-	   src.Type != "imm" && !isFloatSpelling(src.Value) {
+	if (src.DataType == "int" || src.DataType == "unsigned int" || src.DataType == "unsigned" ||
+		dst.DataType == "int" || dst.DataType == "unsigned int" || dst.DataType == "unsigned" ||
+		strings.HasPrefix(src.DataType, "enum ") || strings.HasPrefix(dst.DataType, "enum ")) &&
+		src.Type != "imm" && !isFloatSpelling(src.Value) {
 		// Use 32-bit mov for integer types when loading from memory
 		// But not for immediate integer values (those should use movl anyway)
 		if src.Type == "mem" || src.Type == "var" || src.Type == "ptr" {
 			use32Bit = true
 		}
 	}
-	
+
 	if use32Bit {
 		// Use 32-bit load with sign extension
 		dstStr32 := ce.formatOperand32(dst)
 		srcStr32 := ce.formatOperand32(src)
-		
+
 		// Check for memory-to-memory
 		srcIsMem := strings.Contains(srcStr, "(") && strings.Contains(srcStr, ")")
 		dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-		
+
 		if srcIsMem && dstIsMem {
 			ce.output.WriteString("    movl ")
 			ce.output.WriteString(srcStr32)
@@ -1684,7 +1693,7 @@ func (ce *CodeEmitter) emitMov(dst, src *Operand) {
 		}
 		return
 	}
-	
+
 	// Handle immediate to memory (movabs for wide constants)
 	if dst.Type == "mem" && src.Type == "imm" {
 		if !isFloatSpelling(src.Value) {
@@ -1695,11 +1704,11 @@ func (ce *CodeEmitter) emitMov(dst, src *Operand) {
 		ce.line2("movq", "%rax", dstStr)
 		return
 	}
-	
+
 	// Check for memory-to-memory by pattern (both have (%reg) syntax)
 	srcIsMem := strings.Contains(srcStr, "(") && strings.Contains(srcStr, ")")
 	dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-	
+
 	if srcIsMem && dstIsMem {
 		// Memory to memory through register
 		ce.line2("movq", srcStr, "%rax")
@@ -1725,11 +1734,11 @@ func (ce *CodeEmitter) emitMovFloat(dst, src *Operand) {
 	// Move floating point values using XMM registers and movsd
 	dstStr := ce.formatOperand(dst)
 	srcStr := ce.formatOperand(src)
-	
+
 	// Handle floating point immediate values
 	if src.Type == "imm" {
 		label := ce.getFloatLabel(src.Value)
-		
+
 		// Load the float constant using movsd
 		if dst.Type == "freg" {
 			ce.output.WriteString("    movsd ")
@@ -1748,7 +1757,7 @@ func (ce *CodeEmitter) emitMovFloat(dst, src *Operand) {
 		}
 		return
 	}
-	
+
 	// Source is in memory or temp register, destination is XMM register
 	if dst.Type == "freg" {
 		if src.Type == "temp" || src.Type == "reg" {
@@ -1768,10 +1777,11 @@ func (ce *CodeEmitter) emitMovFloat(dst, src *Operand) {
 		}
 		return
 	}
-	
+
 	// If not a float register destination, fall back to regular mov
 	ce.emitMov(dst, src)
 }
+
 // normFloatDT strips storage qualifiers for float detection ("static
 // float" etc.). Fast paths first: plain spellings (the common case) skip
 // the qualifier loop, and single words can't hold "qualifier + type".
@@ -1794,9 +1804,9 @@ func normFloatDT(t string) string {
 func (ce *CodeEmitter) emitBinaryOp(op string, dst, src1, src2 *Operand) {
 	// Check if this is a float operation
 	isFloat := (normFloatDT(dst.DataType) == "float" || normFloatDT(dst.DataType) == "double" ||
-	            normFloatDT(src1.DataType) == "float" || normFloatDT(src1.DataType) == "double" ||
-	            normFloatDT(src2.DataType) == "float" || normFloatDT(src2.DataType) == "double")
-	
+		normFloatDT(src1.DataType) == "float" || normFloatDT(src1.DataType) == "double" ||
+		normFloatDT(src2.DataType) == "float" || normFloatDT(src2.DataType) == "double")
+
 	if isFloat {
 		// Float operation using SSE instructions (computed in double;
 		// single-precision inputs convert up, float results convert back).
@@ -1825,18 +1835,18 @@ func (ce *CodeEmitter) emitBinaryOp(op string, dst, src1, src2 *Operand) {
 			return
 		}
 	}
-	
+
 	// Integer operation
 	// Move src1 to dst
 	ce.emitMov(dst, src1)
-	
+
 	// Apply operation - handle float immediates, then oversized ints
 	src2Str := ce.loadFloatIfNeeded(src2, "%r10")
 	if src2Str == ce.formatOperand(src2) {
 		src2Str = ce.loadIntImmIfNeeded(src2, "%r10")
 	}
 	dstStr := ce.formatOperand(dst)
-	
+
 	if dst.Type == "mem" && src2.Type == "mem" {
 		ce.line2("movq", src2Str, "%rax")
 		ce.line2(op, "%rax", dstStr)
@@ -1848,9 +1858,9 @@ func (ce *CodeEmitter) emitBinaryOp(op string, dst, src1, src2 *Operand) {
 func (ce *CodeEmitter) emitMul(dst, src1, src2 *Operand) {
 	// Check if this is a float operation
 	isFloat := (dst.DataType == "float" || dst.DataType == "double" ||
-	            src1.DataType == "float" || src1.DataType == "double" ||
-	            src2.DataType == "float" || src2.DataType == "double")
-	
+		src1.DataType == "float" || src1.DataType == "double" ||
+		src2.DataType == "float" || src2.DataType == "double")
+
 	if isFloat {
 		// Float multiplication (double precision, float converts both ways).
 		ce.emitFloatLoadToXmm(src1, "%xmm0")
@@ -1859,14 +1869,14 @@ func (ce *CodeEmitter) emitMul(dst, src1, src2 *Operand) {
 		ce.emitFloatStoreFromXmm("%xmm0", dst)
 		return
 	}
-	
+
 	// Integer multiplication
 	ce.emitMov(dst, src1)
-	
+
 	src2Str := ce.loadFloatIfNeeded(src2, "%r10")
 	dstStr := ce.formatOperand(dst)
 	dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-	
+
 	if dstIsMem {
 		// imul doesn't support memory destination - use rax
 		ce.line2("movq", dstStr, "%rax")
@@ -1886,9 +1896,9 @@ func (ce *CodeEmitter) emitMul(dst, src1, src2 *Operand) {
 func (ce *CodeEmitter) emitDiv(dst, src1, src2 *Operand) {
 	// Check if this is a float operation
 	isFloat := (dst.DataType == "float" || dst.DataType == "double" ||
-	            src1.DataType == "float" || src1.DataType == "double" ||
-	            src2.DataType == "float" || src2.DataType == "double")
-	
+		src1.DataType == "float" || src1.DataType == "double" ||
+		src2.DataType == "float" || src2.DataType == "double")
+
 	if isFloat {
 		// Float division (double precision, float converts both ways).
 		ce.emitFloatLoadToXmm(src1, "%xmm0")
@@ -1897,7 +1907,7 @@ func (ce *CodeEmitter) emitDiv(dst, src1, src2 *Operand) {
 		ce.emitFloatStoreFromXmm("%xmm0", dst)
 		return
 	}
-	
+
 	// Division requires RAX and RDX
 	// Unsigned (either side unsigned per C conversions) uses div, not idiv.
 	// The selector normalizes the result DataType to an unsigned spelling,
@@ -2068,7 +2078,7 @@ func isUnsignedPrefix(t string) bool {
 
 func (ce *CodeEmitter) emitShift(op string, dst, src1, src2 *Operand) {
 	ce.emitMov(dst, src1)
-	
+
 	// Shift amount must be in CL
 	if src2.Type != "imm" {
 		ce.output.WriteString("    movq ")
@@ -2155,7 +2165,7 @@ func (ce *CodeEmitter) emitComparison(setcc string, dst, src1, src2 *Operand) {
 		src1Str = ce.formatOperand32(src1)
 		src2Str = ce.formatOperand32(src2)
 	}
-	
+
 	// Handle float immediates - they need to be in .rodata.
 	// Either side can be immediate (e.g. `1.5f < 3.5f` folds neither
 	// side); each gets its own scratch register.
@@ -2199,7 +2209,7 @@ func (ce *CodeEmitter) emitComparison(setcc string, dst, src1, src2 *Operand) {
 
 	src1IsMem := strings.Contains(src1Str, "(") && strings.Contains(src1Str, ")")
 	src2IsMem := strings.Contains(src2Str, "(") && strings.Contains(src2Str, ")")
-	
+
 	if src1IsMem && src2IsMem {
 		// Both are memory - load one into register
 		if cmpOp == "cmpl" {
@@ -2224,12 +2234,12 @@ func (ce *CodeEmitter) emitComparison(setcc string, dst, src1, src2 *Operand) {
 		ce.output.WriteString(src1Str)
 		ce.output.WriteString("\n")
 	}
-	
+
 	ce.lineA(setcc, "%al")
-	
+
 	dstStr := ce.formatOperand(dst)
 	dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-	
+
 	if dstIsMem {
 		ce.output.WriteString("    movzbq %al, %rax\n")
 		ce.line2("movq", "%rax", dstStr)
@@ -2318,48 +2328,48 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 				ce.line2("movq", "%rax", dstStr)
 			}
 		} else {
-				// Direct load to register - use appropriate size
-				if src.Size > 0 && src.Size < 8 {
-					if src.IsGlobal {
-						// For direct register loads, we can use movl directly which zeros upper bits
-						dstStr32 := ce.formatOperand32(dst)
-						unsigned := strings.Contains(src.DataType, "unsigned")
-						if src.Size == 4 {
-								ce.output.WriteString("    movl ")
-								ce.output.WriteString(ce.globalRef(src))
-								ce.output.WriteString(", ")
-								ce.output.WriteString(dstStr32)
-								ce.output.WriteString("\n")
-						} else if src.Size == 2 {
-								if unsigned {
-									ce.output.WriteString("    movzwl ")
-									ce.output.WriteString(ce.globalRef(src))
-									ce.output.WriteString(", ")
-									ce.output.WriteString(dstStr32)
-									ce.output.WriteString("\n")
-								} else {
-									ce.output.WriteString("    movswl ")
-									ce.output.WriteString(ce.globalRef(src))
-									ce.output.WriteString(", ")
-									ce.output.WriteString(dstStr32)
-									ce.output.WriteString("\n")
-								}
-						} else if src.Size == 1 {
-								if unsigned {
-									ce.output.WriteString("    movzbl ")
-									ce.output.WriteString(ce.globalRef(src))
-									ce.output.WriteString(", ")
-									ce.output.WriteString(dstStr32)
-									ce.output.WriteString("\n")
-								} else {
-									ce.output.WriteString("    movsbl ")
-									ce.output.WriteString(ce.globalRef(src))
-									ce.output.WriteString(", ")
-									ce.output.WriteString(dstStr32)
-									ce.output.WriteString("\n")
-								}
+			// Direct load to register - use appropriate size
+			if src.Size > 0 && src.Size < 8 {
+				if src.IsGlobal {
+					// For direct register loads, we can use movl directly which zeros upper bits
+					dstStr32 := ce.formatOperand32(dst)
+					unsigned := strings.Contains(src.DataType, "unsigned")
+					if src.Size == 4 {
+						ce.output.WriteString("    movl ")
+						ce.output.WriteString(ce.globalRef(src))
+						ce.output.WriteString(", ")
+						ce.output.WriteString(dstStr32)
+						ce.output.WriteString("\n")
+					} else if src.Size == 2 {
+						if unsigned {
+							ce.output.WriteString("    movzwl ")
+							ce.output.WriteString(ce.globalRef(src))
+							ce.output.WriteString(", ")
+							ce.output.WriteString(dstStr32)
+							ce.output.WriteString("\n")
+						} else {
+							ce.output.WriteString("    movswl ")
+							ce.output.WriteString(ce.globalRef(src))
+							ce.output.WriteString(", ")
+							ce.output.WriteString(dstStr32)
+							ce.output.WriteString("\n")
 						}
-					} else {
+					} else if src.Size == 1 {
+						if unsigned {
+							ce.output.WriteString("    movzbl ")
+							ce.output.WriteString(ce.globalRef(src))
+							ce.output.WriteString(", ")
+							ce.output.WriteString(dstStr32)
+							ce.output.WriteString("\n")
+						} else {
+							ce.output.WriteString("    movsbl ")
+							ce.output.WriteString(ce.globalRef(src))
+							ce.output.WriteString(", ")
+							ce.output.WriteString(dstStr32)
+							ce.output.WriteString("\n")
+						}
+					}
+				} else {
 					// Local variable load (signed types sign-extend;
 					// plain char/short are signed on x86-64).
 					dstStr32 := ce.formatOperand32(dst)
@@ -2421,7 +2431,7 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 		// Load from array[index]: base(%rbp) + index_temp
 		indexReg := ce.formatOperand(src.IndexTemp)
 		dstReg := ce.formatOperand(dst)
-		
+
 		// Index into r11 unless already a register (a blind copy would
 		// clobber a live temp allocated to r11; immediates can't encode
 		// in SIB addressing at all).
@@ -2431,7 +2441,7 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 			ce.output.WriteString(", %r11\n")
 			indexReg = "%r11"
 		}
-		
+
 		if src.IsGlobal {
 			// Global array: load from symbol + offset
 			ce.output.WriteString("    leaq ")
@@ -2449,7 +2459,7 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 		// Address-of: compute address and store in dst
 		dstStr := ce.formatOperand(dst)
 		dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-		
+
 		if dstIsMem {
 			// Destination is memory, go through rax
 			if src.IsGlobal {
@@ -2482,10 +2492,10 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 		// Dereference: load from address in IndexTemp
 		ptrReg := ce.formatOperand(src.IndexTemp)
 		ptrIsMem := strings.Contains(ptrReg, "(") && strings.Contains(ptrReg, ")")
-		
+
 		dstStr := ce.formatOperand(dst)
 		dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-		
+
 		// If pointer is in memory, load it first
 		if ptrIsMem {
 			ce.output.WriteString("    movq ")
@@ -2493,7 +2503,7 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 			ce.output.WriteString(", %r11\n")
 			ptrReg = "%r11"
 		}
-		
+
 		// Determine the appropriate mov instruction based on data type
 		// Strip qualifiers like const, volatile, etc.
 		dataType := strings.TrimSpace(src.DataType)
@@ -2501,7 +2511,7 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 		dataType = strings.TrimPrefix(dataType, "volatile ")
 		dataType = strings.TrimPrefix(dataType, "register ")
 		dataType = strings.TrimSpace(dataType)
-		
+
 		movInstr := "movq"
 		// Signedness matters: plain char/short are SIGNED on x86-64
 		// (movsbl/movswl); only unsigned uses zero-extension.
@@ -2521,14 +2531,14 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 		} else if src.Size == 1 {
 			movInstr = "movb"
 		}
-		
+
 		if dstIsMem {
 			if movInstr == "movb" {
 				if isUnsigned {
 					ce.output.WriteString("    movb (")
 					ce.output.WriteString(ptrReg)
 					ce.output.WriteString("), %al\n")
-					ce.output.WriteString("    movzbq %al, %rax\n")  // Zero-extend to 64-bit
+					ce.output.WriteString("    movzbq %al, %rax\n") // Zero-extend to 64-bit
 				} else {
 					ce.output.WriteString("    movsbq (")
 					ce.output.WriteString(ptrReg)
@@ -2612,7 +2622,7 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 		// String literal or global label - use leaq to load address
 		dstStr := ce.formatOperand(dst)
 		dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-		
+
 		if dstIsMem {
 			ce.output.WriteString("    leaq ")
 			ce.output.WriteString(ce.globalRef(src))
@@ -2629,9 +2639,9 @@ func (ce *CodeEmitter) emitLoad(dst, src *Operand) {
 		// Load from stack location
 		dstStr := ce.formatOperand(dst)
 		srcStr := ce.formatOperand(src) // This will be offset(%rbp)
-		
+
 		dstIsMem := strings.Contains(dstStr, "(") && strings.Contains(dstStr, ")")
-		
+
 		if dstIsMem {
 			// Mem to mem - use intermediate register
 			ce.line2("movq", srcStr, "%rax")
@@ -2756,10 +2766,10 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 			}
 			return
 		}
-		
+
 		srcStr := ce.formatOperand(src)
 		srcIsMem := strings.Contains(srcStr, "(") && strings.Contains(srcStr, ")")
-		
+
 		if dst.IsGlobal {
 			if src.Type == "imm" || srcIsMem {
 				// Handle float immediates
@@ -2774,16 +2784,16 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 		} else {
 			if srcIsMem || src.Type == "imm" {
 				if src.Type == "imm" && src.DataType == "float" {
-				// Single-precision literal: materialize exact bits.
-				ce.output.WriteString("    movl $")
-				ce.output.WriteString(strconv.FormatUint(uint64(floatBits32(src.Value)), 10))
-				ce.output.WriteString(", %eax\n")
+					// Single-precision literal: materialize exact bits.
+					ce.output.WriteString("    movl $")
+					ce.output.WriteString(strconv.FormatUint(uint64(floatBits32(src.Value)), 10))
+					ce.output.WriteString(", %eax\n")
 				} else if src.Type == "imm" && (src.DataType == "double" || isFloatSpelling(src.Value)) {
-				// Double immediate via .rodata.
-				loadedStr := ce.loadFloatIfNeeded(src, "%rax")
-				if loadedStr != "%rax" {
-					ce.line2("movq", loadedStr, "%rax")
-				}
+					// Double immediate via .rodata.
+					loadedStr := ce.loadFloatIfNeeded(src, "%rax")
+					if loadedStr != "%rax" {
+						ce.line2("movq", loadedStr, "%rax")
+					}
 				} else if src.Type == "imm" {
 					// Integer immediate: movabs when too wide for imm32
 					// (a plain movl silently truncated UL constants).
@@ -2818,11 +2828,11 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 						ce.output.WriteString("(%rbp)\n")
 					}
 				} else {
-				// Wide slot: %rax already holds the full value.
-				ce.output.WriteString("    movq %rax, ")
-				ce.output.WriteString(strconv.Itoa(dst.Offset))
-				ce.output.WriteString("(%rbp)\n")
-			}
+					// Wide slot: %rax already holds the full value.
+					ce.output.WriteString("    movq %rax, ")
+					ce.output.WriteString(strconv.Itoa(dst.Offset))
+					ce.output.WriteString("(%rbp)\n")
+				}
 			} else if dst.Size > 0 && dst.Size < 8 {
 				// Register source into a narrow slot (e.g. i = computed int).
 				if dst.Size == 4 {
@@ -2862,7 +2872,7 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 		// Store to array[index]: base(%rbp) + index_temp
 		// IMPORTANT: Use separate registers for index and value!
 		indexReg := ce.formatOperand(dst.IndexTemp)
-		
+
 		// Index into r11 unless already a register (a blind copy would
 		// clobber a live temp allocated to r11; immediates can't encode
 		// in SIB addressing at all).
@@ -2872,7 +2882,7 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 			ce.output.WriteString(", %r11\n")
 			indexReg = "%r11"
 		}
-		
+
 		// Get source value into rax (movabs for wide integer immediates)
 		srcReg := ce.formatOperand(src)
 		if src.Type == "imm" && src.DataType == "float" {
@@ -2890,7 +2900,7 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 		} else {
 			ce.line2("movq", srcReg, "%rax")
 		}
-		
+
 		if dst.IsGlobal {
 			// Global array: store to symbol + offset
 			ce.output.WriteString("    leaq ")
@@ -2908,7 +2918,7 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 		// Dereference store: store to address in IndexTemp
 		ptrReg := ce.formatOperand(dst.IndexTemp)
 		ptrIsMem := strings.Contains(ptrReg, "(") && strings.Contains(ptrReg, ")")
-		
+
 		// Load pointer into a dedicated register if it's in memory
 		if ptrIsMem {
 			ce.output.WriteString("    movq ")
@@ -2916,16 +2926,16 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 			ce.output.WriteString(", %r11\n")
 			ptrReg = "%r11"
 		}
-		
+
 		srcReg := ce.formatOperand(src)
 		srcIsMem := strings.Contains(srcReg, "(") && strings.Contains(srcReg, ")")
-		
+
 		// Choose a value register that won't clobber the pointer
 		valueReg := "%rax"
 		if ptrReg == "%rax" {
 			valueReg = "%r10"
 		}
-		
+
 		if src.Type == "imm" || srcIsMem || src.Type == "label" {
 			// Need to load source into register first
 			if src.Type == "label" {
@@ -2960,7 +2970,7 @@ func (ce *CodeEmitter) emitStore(dst, src *Operand) {
 			}
 			srcReg = valueReg
 		}
-		
+
 		// Use appropriate store size based on dst.Size
 		if dst.Size == 4 {
 			// 32-bit store - convert register to 32-bit version
@@ -3007,14 +3017,14 @@ func (ce *CodeEmitter) getFloatLabel(value string) string {
 	if !strings.Contains(floatVal, ".") && !strings.ContainsAny(floatVal, "eE") {
 		floatVal = floatVal + ".0"
 	}
-	
+
 	// Check if we already have this float value
 	for label, val := range ce.floatLits {
 		if val == floatVal {
 			return label
 		}
 	}
-	
+
 	// Create new label
 	ce.floatCounter++
 	label := fmt.Sprintf(".FC%d", ce.floatCounter)
@@ -3207,16 +3217,16 @@ func (ce *CodeEmitter) emitSetArg(instr *IRInstruction) {
 	// Set up function argument: move src into dst (argument register)
 	// dst is the argument register (rdi, rsi, etc. or xmm0, xmm1, etc.)
 	// src is the value to pass
-	
-	dstReg := instr.Dst.Value  // e.g., "rdi", "xmm0"
+
+	dstReg := instr.Dst.Value // e.g., "rdi", "xmm0"
 	src := instr.Src1
-	
+
 	// Format the destination register
 	dstStr := "%" + dstReg
-	
+
 	// Check if destination is an XMM register (float)
 	isFloatReg := strings.HasPrefix(dstReg, "xmm")
-	
+
 	// Handle different source types
 	if isFloatReg {
 		// Moving to float register (single-precision promotes to double).
@@ -3242,18 +3252,18 @@ func (ce *CodeEmitter) emitSetArg(instr *IRInstruction) {
 			if src.DataType == "float" {
 				ce.emitFloatLoadToXmm(src, dstStr)
 			} else {
-			srcStr := ce.formatOperand(src)
-			if strings.Contains(srcStr, "(") && strings.Contains(srcStr, ")") {
-				// Source is in memory
-				ce.output.WriteString("    movsd ")
-				ce.output.WriteString(srcStr)
-				ce.output.WriteString(", ")
-				ce.output.WriteString(dstStr)
-				ce.output.WriteString("\n")
-			} else {
-				// Source is in a GPR - use movq to move bitwise
-				ce.line2("movq", srcStr, dstStr)
-			}
+				srcStr := ce.formatOperand(src)
+				if strings.Contains(srcStr, "(") && strings.Contains(srcStr, ")") {
+					// Source is in memory
+					ce.output.WriteString("    movsd ")
+					ce.output.WriteString(srcStr)
+					ce.output.WriteString(", ")
+					ce.output.WriteString(dstStr)
+					ce.output.WriteString("\n")
+				} else {
+					// Source is in a GPR - use movq to move bitwise
+					ce.line2("movq", srcStr, dstStr)
+				}
 			}
 		default:
 			srcStr := ce.formatOperand(src)
@@ -3459,9 +3469,9 @@ func (ce *CodeEmitter) emitMemToEax(mem string, width int, unsigned bool) {
 			ce.output.WriteString(mem)
 			ce.output.WriteString(", %eax\n")
 		} else {
-		ce.output.WriteString("    movsbl ")
-		ce.output.WriteString(mem)
-		ce.output.WriteString(", %eax\n")
+			ce.output.WriteString("    movsbl ")
+			ce.output.WriteString(mem)
+			ce.output.WriteString(", %eax\n")
 		}
 	case 2:
 		if unsigned {
@@ -3843,7 +3853,7 @@ func (ce *CodeEmitter) emitCall(instr *IRInstruction) {
 		ce.output.WriteString(ce.formatOperand(instr.Src1))
 		ce.output.WriteString("\n")
 	}
-	
+
 	// Move result
 	if instr.Dst != nil && instr.Dst.Value != "rax" {
 		ce.emitMov(instr.Dst, &Operand{Type: "reg", Value: "rax"})
@@ -3854,75 +3864,126 @@ func (ce *CodeEmitter) emitCall(instr *IRInstruction) {
 func (ce *CodeEmitter) get32BitReg(reg64 string) string {
 	// Remove % prefix if present
 	reg := strings.TrimPrefix(reg64, "%")
-	
+
 	switch reg {
-	case "rax": return "%eax"
-	case "rbx": return "%ebx"
-	case "rcx": return "%ecx"
-	case "rdx": return "%edx"
-	case "rsi": return "%esi"
-	case "rdi": return "%edi"
-	case "rbp": return "%ebp"
-	case "rsp": return "%esp"
-	case "r8": return "%r8d"
-	case "r9": return "%r9d"
-	case "r10": return "%r10d"
-	case "r11": return "%r11d"
-	case "r12": return "%r12d"
-	case "r13": return "%r13d"
-	case "r14": return "%r14d"
-	case "r15": return "%r15d"
-	default: return reg64  // Return as-is if not recognized
+	case "rax":
+		return "%eax"
+	case "rbx":
+		return "%ebx"
+	case "rcx":
+		return "%ecx"
+	case "rdx":
+		return "%edx"
+	case "rsi":
+		return "%esi"
+	case "rdi":
+		return "%edi"
+	case "rbp":
+		return "%ebp"
+	case "rsp":
+		return "%esp"
+	case "r8":
+		return "%r8d"
+	case "r9":
+		return "%r9d"
+	case "r10":
+		return "%r10d"
+	case "r11":
+		return "%r11d"
+	case "r12":
+		return "%r12d"
+	case "r13":
+		return "%r13d"
+	case "r14":
+		return "%r14d"
+	case "r15":
+		return "%r15d"
+	default:
+		return reg64 // Return as-is if not recognized
 	}
 }
 
 // Helper to convert 64-bit register name to 16-bit
 func (ce *CodeEmitter) get16BitReg(reg64 string) string {
 	reg := strings.TrimPrefix(reg64, "%")
-	
+
 	switch reg {
-	case "rax": return "%ax"
-	case "rbx": return "%bx"
-	case "rcx": return "%cx"
-	case "rdx": return "%dx"
-	case "rsi": return "%si"
-	case "rdi": return "%di"
-	case "rbp": return "%bp"
-	case "rsp": return "%sp"
-	case "r8": return "%r8w"
-	case "r9": return "%r9w"
-	case "r10": return "%r10w"
-	case "r11": return "%r11w"
-	case "r12": return "%r12w"
-	case "r13": return "%r13w"
-	case "r14": return "%r14w"
-	case "r15": return "%r15w"
-	default: return reg64
+	case "rax":
+		return "%ax"
+	case "rbx":
+		return "%bx"
+	case "rcx":
+		return "%cx"
+	case "rdx":
+		return "%dx"
+	case "rsi":
+		return "%si"
+	case "rdi":
+		return "%di"
+	case "rbp":
+		return "%bp"
+	case "rsp":
+		return "%sp"
+	case "r8":
+		return "%r8w"
+	case "r9":
+		return "%r9w"
+	case "r10":
+		return "%r10w"
+	case "r11":
+		return "%r11w"
+	case "r12":
+		return "%r12w"
+	case "r13":
+		return "%r13w"
+	case "r14":
+		return "%r14w"
+	case "r15":
+		return "%r15w"
+	default:
+		return reg64
 	}
 }
 
 // Helper to convert 64-bit register name to 8-bit
 func (ce *CodeEmitter) get8BitReg(reg64 string) string {
 	reg := strings.TrimPrefix(reg64, "%")
-	
+
 	switch reg {
-	case "rax": return "%al"
-	case "rbx": return "%bl"
-	case "rcx": return "%cl"
-	case "rdx": return "%dl"
-	case "rsi": return "%sil"
-	case "rdi": return "%dil"
-	case "rbp": return "%bpl"
-	case "rsp": return "%spl"
-	case "r8": return "%r8b"
-	case "r9": return "%r9b"
-	case "r10": return "%r10b"
-	case "r11": return "%r11b"
-	case "r12": return "%r12b"
-	case "r13": return "%r13b"
-	case "r14": return "%r14b"
-	case "r15": return "%r15b"
-	default: return reg64
+	case "rax":
+		return "%al"
+	case "rbx":
+		return "%bl"
+	case "rcx":
+		return "%cl"
+	case "rdx":
+		return "%dl"
+	case "rsi":
+		return "%sil"
+	case "rdi":
+		return "%dil"
+	case "rbp":
+		return "%bpl"
+	case "rsp":
+		return "%spl"
+	case "r8":
+		return "%r8b"
+	case "r9":
+		return "%r9b"
+	case "r10":
+		return "%r10b"
+	case "r11":
+		return "%r11b"
+	case "r12":
+		return "%r12b"
+	case "r13":
+		return "%r13b"
+	case "r14":
+		return "%r14b"
+	case "r15":
+		return "%r15b"
+	default:
+		return reg64
 	}
 }
 
@@ -4014,7 +4075,7 @@ func (ce *CodeEmitter) formatOperand(op *Operand) string {
 }
 
 func (ce *CodeEmitter) formatOperandCold(op *Operand) string {
-	
+
 	switch op.Type {
 	case "reg":
 		return "%" + op.Value
@@ -4117,37 +4178,37 @@ func (ce *CodeEmitter) formatOperandCold(op *Operand) string {
 
 func (ce *CodeEmitter) buildOutput() string {
 	var result strings.Builder
-	
+
 	// RO data section
 	if ce.rodataSection.Len() > 0 {
 		result.WriteString(ce.rodataSection.String())
 		result.WriteString("\n")
 	}
-	
+
 	// Data section
 	if ce.dataSection.Len() > 0 {
 		result.WriteString("    .data\n")
 		result.WriteString(ce.dataSection.String())
 		result.WriteString("\n")
 	}
-	
+
 	// BSS section
 	if ce.bssSection.Len() > 0 {
 		result.WriteString(ce.bssSection.String())
 		result.WriteString("\n")
 	}
-	
+
 	// Text section
 	result.WriteString(ce.output.String())
-	
+
 	return result.String()
 }
 
 func escapeString(s string) string {
 	// String from lexer already has escape sequences like \n, \t
 	// Just need to escape quotes and backslashes for assembly
-	s = strings.ReplaceAll(s, "\\", "\\\\")  // Escape backslashes first
-	s = strings.ReplaceAll(s, "\"", "\\\"")  // Escape quotes
+	s = strings.ReplaceAll(s, "\\", "\\\\") // Escape backslashes first
+	s = strings.ReplaceAll(s, "\"", "\\\"") // Escape quotes
 	// Now unescape common sequences so GAS interprets them
 	s = strings.ReplaceAll(s, "\\\\n", "\\n")
 	s = strings.ReplaceAll(s, "\\\\t", "\\t")
@@ -4169,14 +4230,14 @@ func escapeString(s string) string {
 func (ce *CodeEmitter) EmitMachineCode() ([]byte, map[string]uint64, error) {
 	// Generate assembly text first
 	asmText := ce.Emit()
-	
+
 	// Create assembler and assemble
 	assembler := NewAssembler()
 	machineCode, err := assembler.AssembleText(asmText)
 	if err != nil {
 		return nil, nil, fmt.Errorf("assembly failed: %w", err)
 	}
-	
+
 	// Return machine code and symbols
 	return machineCode, assembler.GetSymbols(), nil
 }

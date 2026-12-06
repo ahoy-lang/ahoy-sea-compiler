@@ -1548,6 +1548,37 @@ func (is *InstructionSelector) getTypeSizeHelper(typ string, visited map[string]
 		return is.getTypeSizeHelper(actualType, visited)
 	}
 
+	// Fixed arrays, e.g. the pointee of `char (*p)[64]` or a struct
+	// member spelling. Total object size = element size * bounds.
+	if open := strings.IndexByte(typ, '['); open > 0 && strings.HasSuffix(typ, "]") {
+		count := 1
+		dims := typ[open:]
+		valid := true
+		for len(dims) > 0 {
+			if dims[0] != '[' {
+				valid = false
+				break
+			}
+			close := strings.IndexByte(dims, ']')
+			if close < 0 {
+				valid = false
+				break
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(dims[1:close]))
+			if err != nil || n <= 0 {
+				valid = false
+				break
+			}
+			count *= n
+			dims = dims[close+1:]
+		}
+		if valid {
+			if s := is.getTypeSizeHelper(strings.TrimSpace(typ[:open]), visited); s > 0 {
+				return s * count
+			}
+		}
+	}
+
 	// Basic types
 	if s, ok := cSizeOf(typ); ok {
 		return s
@@ -1638,9 +1669,17 @@ func (is *InstructionSelector) resolveType(typ string) string {
 	// Leading qualifiers don't affect identity/size; strip them so
 	// "const struct Foo" resolves like "struct Foo".
 	typ = strings.TrimSpace(typ)
-	for _, q := range []string{"const ", "volatile ", "static ", "extern ", "register "} {
-		if strings.HasPrefix(typ, q) {
-			typ = strings.TrimSpace(strings.TrimPrefix(typ, q))
+	for {
+		trimmed := false
+		for _, q := range []string{"const ", "volatile ", "static ", "extern ", "register ", "inline ", "_Thread_local "} {
+			if strings.HasPrefix(typ, q) {
+				typ = strings.TrimSpace(strings.TrimPrefix(typ, q))
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
 		}
 	}
 	// Count and strip pointers
@@ -3910,6 +3949,13 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 				finalAddr := is.newTemp()
 				is.emit(OpAdd, finalAddr, baseAddr, byteOffset)
 
+				// Pointer-to-array: p[i] denotes the array object and
+				// decays to a pointer to its first element.
+				if elem, _, isPtrArray := splitPtrArrayType(varType); isPtrArray {
+					finalAddr.DataType = elem + "*"
+					return finalAddr, nil
+				}
+
 				// Load from the computed address
 				result := is.newTemp()
 				result.DataType = elementType
@@ -5829,13 +5875,16 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 		}
 		// Create temporary struct and initialize fields
 		// Extract struct name from type
-		structType := node.DataType
+		structType := is.resolveType(node.DataType)
 		structName := structType
 		// Strip pointers
 		for len(structName) > 0 && structName[len(structName)-1] == '*' {
 			structName = structName[:len(structName)-1]
 		}
 		structName = strings.TrimSpace(structName)
+		for _, q := range []string{"const ", "volatile ", "static ", "extern ", "register "} {
+			structName = strings.TrimSpace(strings.TrimPrefix(structName, q))
+		}
 
 		if len(structName) > 7 && structName[:7] == "struct " {
 			structName = structName[7:]

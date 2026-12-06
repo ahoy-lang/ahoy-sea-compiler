@@ -1648,6 +1648,12 @@ func (p *Parser) parseTopLevel() (*ASTNode, error) {
 	// Parse type
 	dataType := p.parseType()
 
+	// Global pointer-to-array declarator: `char (*names)[64] = NULL;`.
+	if p.match1(LPAREN) {
+		if name, suffix, ok := p.tryParsePtrToArrayDeclarator(); ok {
+			return p.parseGlobalVar(name, strings.TrimRight(dataType, "*")+suffix+"*")
+		}
+	}
 	// Global function pointer: `void (*hook)(int);` / `void (*hook)(void) = 0;`
 	// parseType stops at the '(', so recognise the declarator here before
 	// the ordinary identifier path (which would silently skip the decl).
@@ -3159,6 +3165,85 @@ func (p *Parser) tryParseFnPtrDeclarator() (name string, ok bool) {
 	return name, true
 }
 
+// parseBracketDims consumes one or more constant array bounds and returns
+// their canonical suffix, e.g. "[64]" or "[3][4]". Used by the
+// pointer-to-array declarator and cast parsers.
+func (p *Parser) parseBracketDims() (string, error) {
+	var b strings.Builder
+	for p.match1(LBRACKET) {
+		p.step()
+		if p.match1(RBRACKET) {
+			b.WriteString("[]")
+			p.step()
+			continue
+		}
+		expr, err := p.parseExpression()
+		if err != nil {
+			return "", err
+		}
+		v, ok := p.evalConstInt(expr)
+		if !ok || v <= 0 {
+			return "", fmt.Errorf("array size must be a constant")
+		}
+		b.WriteString("[")
+		b.WriteString(fmt.Sprintf("%d", v))
+		b.WriteString("]")
+		if !p.match1(RBRACKET) {
+			return "", fmt.Errorf("expected ]")
+		}
+		p.step()
+	}
+	return b.String(), nil
+}
+
+// tryParsePtrToArrayDeclarator recognises `(*name)[N]...` (a pointer to an
+// array) after a base type. It consumes the parenthesised declarator and its
+// bounds, returning the name and canonical bounds suffix. The whole
+// declarator is rewound when the shape does not match, so callers can fall
+// back to the ordinary pointer/function-pointer paths.
+func (p *Parser) tryParsePtrToArrayDeclarator() (name, suffix string, ok bool) {
+	if !p.match1(LPAREN) {
+		return "", "", false
+	}
+	save := p.pos
+	p.step() // (
+	// Optional calling-convention identifiers before the star.
+	for p.match1(IDENTIFIER) {
+		p.step()
+	}
+	if !p.match1(STAR) {
+		p.pos = save
+		return "", "", false
+	}
+	p.step()
+	if !p.match1(IDENTIFIER) {
+		p.pos = save
+		return "", "", false
+	}
+	name = p.current().Lexeme
+	p.step()
+	// Optional calling-convention identifier after the name.
+	if p.match1(IDENTIFIER) {
+		name = p.current().Lexeme
+		p.step()
+	}
+	if !p.match1(RPAREN) {
+		p.pos = save
+		return "", "", false
+	}
+	p.step()
+	if !p.match1(LBRACKET) {
+		p.pos = save
+		return "", "", false
+	}
+	suffix, err := p.parseBracketDims()
+	if err != nil || suffix == "" {
+		p.pos = save
+		return "", "", false
+	}
+	return name, suffix, true
+}
+
 func (p *Parser) parseVarDecl() (*ASTNode, error) {
 	dataType := p.parseType()
 	if p.curFunc != nil && strings.HasPrefix(strings.TrimSpace(dataType), "static ") {
@@ -3176,24 +3261,36 @@ func (p *Parser) parseVarDecl() (*ASTNode, error) {
 		if len(decls) > 0 {
 			declType = baseType
 		}
+		// Pointer-to-array declarator: `char (*names)[64];`. The object is
+		// an 8-byte pointer; the bounds are kept in the spelling so indexed
+		// access and pointer arithmetic use the correct element stride.
+		ptrArrayName, ptrArraySuffix, isPtrArray := p.tryParsePtrToArrayDeclarator()
 		// Function-pointer declarator: `void (*finish)(void);`. spass
 		// models all function pointers as 8-byte pointers (`void*`),
 		// so discard any stars folded into the return type here.
-		fnPtrName, isFnPtr := p.tryParseFnPtrDeclarator()
-		if isFnPtr {
-			declType = baseType + "*"
-		}
-		if !isFnPtr {
-			for p.match1(STAR) {
-				declType += "*"
-				p.step()
+		fnPtrName, isFnPtr := "", false
+		if isPtrArray {
+			declType = baseType + ptrArraySuffix + "*"
+		} else {
+			fnPtrName, isFnPtr = p.tryParseFnPtrDeclarator()
+			if isFnPtr {
+				declType = baseType + "*"
+			}
+			if !isFnPtr {
+				for p.match1(STAR) {
+					declType += "*"
+					p.step()
+				}
 			}
 		}
 
 		var varName string
-		if isFnPtr {
+		switch {
+		case isPtrArray:
+			varName = ptrArrayName
+		case isFnPtr:
 			varName = fnPtrName
-		} else {
+		default:
 			if !p.match1(IDENTIFIER) {
 				return nil, fmt.Errorf("expected identifier")
 			}
@@ -4293,6 +4390,28 @@ func (p *Parser) parsePrimary() (*ASTNode, error) {
 					return nil, fmt.Errorf("expected ) in function pointer cast")
 				}
 				p.step()
+				// Pointer-to-array cast: (char (*)[64])expr. The value is
+				// an address; keep the bounds in the spelling so indexing
+				// the result uses the element stride.
+				if p.match1(LBRACKET) {
+					suffix, derr := p.parseBracketDims()
+					if derr != nil {
+						return nil, derr
+					}
+					if !p.match1(RPAREN) {
+						return nil, fmt.Errorf("expected ) after pointer-to-array cast")
+					}
+					p.step()
+					expr, xerr := p.parseUnary()
+					if xerr != nil {
+						return nil, xerr
+					}
+					return p.newNode(ASTNode{
+						Type:     NodeCast,
+						DataType: castType + suffix + "*",
+						Children: []*ASTNode{expr},
+					}), nil
+				}
 				if !p.match1(LPAREN) {
 					return nil, fmt.Errorf("expected (params) in function pointer cast")
 				}
@@ -4495,8 +4614,22 @@ func (p *Parser) parseCompoundLiteral(typeName string) (*ASTNode, error) {
 	// Parse compound literal: {.field1=val1, .field2=val2, ...}
 	// or positional: {val1, val2, ...}
 
-	// Resolve typedef
-	resolvedType := p.resolveTypedef(typeName)
+	// Resolve typedef. Storage classes belong to the declared object, not
+	// the compound literal's type (e.g. `static Texture2D t = {0}`).
+	resolvedType := p.resolveTypedef(strings.TrimSpace(typeName))
+	for {
+		trimmed := false
+		for _, q := range []string{"static ", "const ", "volatile ", "extern ", "register ", "inline "} {
+			if strings.HasPrefix(resolvedType, q) {
+				resolvedType = strings.TrimSpace(strings.TrimPrefix(resolvedType, q))
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
 
 	if !p.match1(LBRACE) {
 		return nil, fmt.Errorf("expected { for compound literal")

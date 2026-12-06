@@ -136,7 +136,10 @@ func (f *funcState) memAddrToReg(a Addr) int {
 
 // memSpellingOfType renders a CType back to a parseable spelling.
 func memSpellingOfType(ty CType) string {
-	if ty.IsPtr && !strings.HasSuffix(strings.TrimSpace(ty.Name), "*") {
+	if ty.IsPtr {
+		if strings.HasSuffix(strings.TrimSpace(ty.Name), "*") {
+			return ty.Name
+		}
 		return strings.TrimSpace(ty.Name) + "*"
 	}
 	if idx := strings.Index(ty.Name, "["); idx >= 0 {
@@ -242,6 +245,11 @@ func (f *funcState) memSpelling(n *ASTNode) string {
 		// Element spelling: peel one pointer level, else the base
 		// spelling already names the element type.
 		bs := strings.TrimSpace(f.memSpelling(n.Children[0]))
+		// Indexing a pointer-to-array yields the array object, which decays
+		// to a pointer to its first element for the next index level.
+		if elem, _, ok := splitPtrArrayType(bs); ok {
+			return elem + "*"
+		}
 		if strings.HasSuffix(bs, "*") {
 			return memStripOnePtr(sp, bs)
 		}
@@ -736,6 +744,10 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 	dynStride := 0
 	finalSize := 8
 	nLevels := len(idxs)
+	// A pointer-to-array (`char (*p)[64]`) consumes one index as array
+	// arithmetic. The address already points at the array object, so the
+	// next index level must not load a pointer from it.
+	noLoadNext := false
 
 	// Reserve the live base/index registers across index evaluation.
 	// genRVal/materialize hand out round-robin scratches that would
@@ -816,6 +828,7 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 			if stride <= 0 {
 				stride = 8
 			}
+			_, _, pointeeIsArray := arrayTypeSize(curElem.Name, f.sp)
 			next := f.memPointed(curElem)
 			curElem = next
 			curIsPtr = false // scalar (or refreshed below if still ptr)
@@ -825,6 +838,9 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 			finalSize = next.Size
 			if finalSize <= 0 {
 				finalSize = 8
+			}
+			if pointeeIsArray {
+				noLoadNext = true
 			}
 		}
 
@@ -857,7 +873,9 @@ func (f *funcState) memAddrOfIndex(n *ASTNode) Addr {
 		if !last {
 			// Peel one level: arrays stay address arithmetic; pointers
 			// (and arrays whose element is a pointer) need a load.
-			needLoad := !curIsArray
+			// A pointer-to-array already left us at the array object.
+			needLoad := !curIsArray && !noLoadNext
+			noLoadNext = false
 			if needLoad {
 				lr := f.memCollapseLoad(hasBaseAddr, baseAddr, baseReg, stat, dyn)
 				baseReg, hasBaseAddr, stat, dyn = lr, false, 0, -1

@@ -113,7 +113,85 @@ func ctypeOf(spelling string, p *SPass) (CType, bool) {
 	if strings.HasSuffix(t, "*") {
 		return CType{Name: t, Size: 8, IsPtr: true}, true
 	}
+	// Arrays kept as object types, e.g. the pointee of `char (*)[64]`.
+	// The size is the whole object; element resolution happens at the
+	// pointer/array layer.
+	if n, elem, ok := arrayTypeSize(t, p); ok {
+		return CType{Name: t, Size: elem.Size * n}, true
+	}
 	return ctypeResolve(t, p)
+}
+
+// splitPtrArrayType splits a pointer-to-array spelling such as "char[64]*"
+// into its element spelling and total element count. It is deliberately
+// strict about the `T[N]*` shape so ordinary pointer spellings are untouched.
+func splitPtrArrayType(spelling string) (elem string, count int, ok bool) {
+	t := strings.TrimSpace(spelling)
+	if !strings.HasSuffix(t, "*") {
+		return "", 0, false
+	}
+	inner := strings.TrimSpace(strings.TrimSuffix(t, "*"))
+	open := strings.IndexByte(inner, '[')
+	if open <= 0 || !strings.HasSuffix(inner, "]") {
+		return "", 0, false
+	}
+	elem = strings.TrimSpace(inner[:open])
+	if elem == "" {
+		return "", 0, false
+	}
+	count = 1
+	dims := inner[open:]
+	for len(dims) > 0 {
+		if dims[0] != '[' {
+			return "", 0, false
+		}
+		close := strings.IndexByte(dims, ']')
+		if close < 0 {
+			return "", 0, false
+		}
+		dim := strings.TrimSpace(dims[1:close])
+		n, err := strconv.Atoi(dim)
+		if err != nil || n <= 0 {
+			return "", 0, false
+		}
+		count *= n
+		dims = dims[close+1:]
+	}
+	return elem, count, true
+}
+
+// arrayTypeSize parses a fixed array spelling `T[N]`/`T[N][M]` into its
+// element type and total element count.
+func arrayTypeSize(spelling string, p *SPass) (count int, elem CType, ok bool) {
+	t := strings.TrimSpace(spelling)
+	open := strings.IndexByte(t, '[')
+	if open <= 0 || !strings.HasSuffix(t, "]") {
+		return 0, CType{}, false
+	}
+	elemSpelling := strings.TrimSpace(t[:open])
+	count = 1
+	dims := t[open:]
+	for len(dims) > 0 {
+		if dims[0] != '[' {
+			return 0, CType{}, false
+		}
+		close := strings.IndexByte(dims, ']')
+		if close < 0 {
+			return 0, CType{}, false
+		}
+		dim := strings.TrimSpace(dims[1:close])
+		n, err := strconv.Atoi(dim)
+		if err != nil || n <= 0 {
+			return 0, CType{}, false
+		}
+		count *= n
+		dims = dims[close+1:]
+	}
+	et, ok := ctypeOf(elemSpelling, p)
+	if !ok || et.Size <= 0 {
+		return 0, CType{}, false
+	}
+	return count, et, true
 }
 
 // ctypeResolve handles the non-typedef, non-pointer core.

@@ -36,7 +36,7 @@ func TestNativeAhoySubset(t *testing.T) {
 	cases := []struct{ name, src, want string }{
 		{
 			name: "print arithmetic",
-			src: `@ main ||:
+			src: `@ main || do
 	x: 2
 	y: 3
 	print("sum", x + y)
@@ -46,7 +46,7 @@ $
 		},
 		{
 			name: "loop and call",
-			src: `@ sum_to |n:int| int:
+			src: `@ sum_to |n:int| int do
 	s: 0
 	i: 1
 	loop while i <= n do
@@ -55,7 +55,7 @@ $
 	$
 	return s
 $
-@ main ||:
+@ main || do
 	t: sum_to(10)
 	print("sum", t)
 $
@@ -64,10 +64,10 @@ $
 		},
 		{
 			name: "float bool if",
-			src: `@ half |x:float| float:
+			src: `@ half |x:float| float do
 	return x / 2.0
 $
-@ main ||:
+@ main || do
 	y: half(5.0)
 	b: true
 	if b then
@@ -79,7 +79,7 @@ $
 		},
 		{
 			name: "string returns",
-			src: `@ classify |n:int| string:
+			src: `@ classify |n:int| string do
 	if n < 0 then
 		return "neg"
 	else
@@ -87,7 +87,7 @@ $
 	$
 	return "?"
 $
-@ main ||:
+@ main || do
 	a: classify(-1)
 	b: classify(2)
 	print(a, b)
@@ -104,7 +104,7 @@ $
 func TestNativeAhoyFallbackOnUnsupported(t *testing.T) {
 	dir := t.TempDir()
 	input := filepath.Join(dir, "main.ahoy")
-	src := `@ main ||:
+	src := `@ main || do
 	a: [1, 2, 3]
 	print(a)
 $

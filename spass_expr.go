@@ -402,14 +402,28 @@ func (f *funcState) exArrayResultIsArray(n *ASTNode) bool {
 		}
 		if lv, ok := f.lookup(name); ok {
 			if c := strings.Count(lv.Type.Name, "["); c > 0 {
+				if _, _, ptrArray := splitPtrArrayType(lv.Type.Name); ptrArray {
+					return k <= c
+				}
 				return k < c
 			}
 		}
 		for i := range f.params {
 			if f.params[i].Name == name {
 				if c := strings.Count(f.params[i].Type.Name, "["); c > 0 {
+					if _, _, ptrArray := splitPtrArrayType(f.params[i].Type.Name); ptrArray {
+						return k <= c
+					}
 					return k < c
 				}
+			}
+		}
+		if g, ok := f.sp.globals[name]; ok && g != nil {
+			if c := strings.Count(g.Type, "["); c > 0 {
+				if _, _, ptrArray := splitPtrArrayType(g.Type); ptrArray {
+					return k <= c
+				}
+				return k < c
 			}
 		}
 		return false
@@ -488,6 +502,11 @@ func (f *funcState) exLValType(n *ASTNode) (CType, bool) {
 				return t, true
 			}
 			if t.IsPtr {
+				// `p[i]` where p is `T[N]*`: one index consumes the array
+				// bound, yielding an element pointer (array decay).
+				if elem, _, ok := splitPtrArrayType(t.Name); ok {
+					return CType{Name: elem + "*", Size: 8, IsPtr: true}, true
+				}
 				return f.exPointeeOf(t, n)
 			}
 			// Multi-dim elements stay arrays: decay to pointer.
@@ -859,7 +878,9 @@ func (f *funcState) exIsArrayName(name string, lv *LocalVar) bool {
 			return lv.isArray
 		}
 		lv.arrayKnown = true
-		if strings.Contains(lv.Type.Name, "[") {
+		// `char (*p)[64]` is a pointer object, not an array: it must load
+		// its pointer value rather than decay to its own address.
+		if !lv.Type.IsPtr && strings.Contains(lv.Type.Name, "[") {
 			lv.isArray = true
 			return true
 		}
