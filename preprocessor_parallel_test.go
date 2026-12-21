@@ -7,7 +7,7 @@ import (
 )
 
 func BenchmarkLargestConditionalGap(b *testing.B) {
-	source, err := os.ReadFile("../bell/output/bell_unity.c")
+	source, err := os.ReadFile("../atoy/output/bell_unity.c")
 	if err != nil {
 		b.Skip(err)
 	}

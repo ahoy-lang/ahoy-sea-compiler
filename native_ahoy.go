@@ -59,7 +59,7 @@ func tryNativeAhoy(input string, cfg ahoyRunConfig) (bool, error) {
 		return true, fmt.Errorf("front-end reported %d syntax diagnostic(s)", len(diags))
 	}
 	// Cheap shape gate before the (relatively expensive) semantic pass:
-	// real projects like Bell start with imports/structs and must fall back
+	// real projects like Atoy start with imports/structs and must fall back
 	// immediately.
 	for _, child := range ast.Children {
 		switch child.Type {

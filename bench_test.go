@@ -9,7 +9,7 @@ import (
 // TestProfileProcess times each sub-step of Preprocessor.Process on the real
 // generated main.c so we can see where the wall-clock goes.
 func TestProfileProcess(t *testing.T) {
-	src, err := os.ReadFile("../bell/output/main.c")
+	src, err := os.ReadFile("../atoy/output/main.c")
 	if err != nil {
 		t.Skip("no main.c:", err)
 	}
@@ -28,13 +28,13 @@ func TestProfileProcess(t *testing.T) {
 	_ = s2
 
 	p := NewPreprocessor()
-	// Mirror the real bell-sea -I paths (relative to the bell dir).
+	// Mirror the real atoy-sea -I paths (relative to the atoy dir).
 	for _, inc := range []string{
-		"../bell/repos",
-		"../bell/repos/box2d/include",
-		"../bell/repos/box3d/include",
-		"../bell/repos/SDL3/include",
-		"../bell/output",
+		"../atoy/repos",
+		"../atoy/repos/box2d/include",
+		"../atoy/repos/box3d/include",
+		"../atoy/repos/SDL3/include",
+		"../atoy/output",
 	} {
 		p.AddIncludePath(inc)
 	}

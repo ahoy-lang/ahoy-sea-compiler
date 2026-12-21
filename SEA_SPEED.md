@@ -4,12 +4,12 @@
 
 The historical figures below are from the 2026-10-18 multi-pass pipeline. The
 current default path uses `-single-pass` plus the shared header cache, so they
-no longer describe a cold build. Measured on this machine from `bell/` with a
+no longer describe a cold build. Measured on this machine from `atoy/` with a
 fresh `XDG_CACHE_HOME` and `AHOY_SEA_NOCACHE=1` (forces the C compile; the
 editor then runs 40 frames):
 
 ```sh
-cd bell
+cd atoy
 rm -rf /tmp/sea-cold && mkdir /tmp/sea-cold
 XDG_CACHE_HOME=/tmp/sea-cold AHOY_SEA_NOCACHE=1 SEA_NO_HEADER_CACHE=1 \
   ./run.sh -sea shot editor       # Time: 444.6ms (true cold, no header cache)
@@ -20,7 +20,7 @@ XDG_CACHE_HOME=/tmp/tcc-cold ./run.sh shot editor
 ```
 
 The sea path compiles a 9.7 MB unity (`output/bell_unity.c`, 162k lines); the
-TCC path compiles `output/bell.c` plus the same inlined engine headers. Both
+TCC path compiles `output/atoy.c` plus the same inlined engine headers. Both
 preprocess roughly the same C text, so these are comparable cold workloads.
 
 **Conclusion:** a cold `-sea` editor compile is now ~290-445 ms versus ~277 ms
@@ -29,7 +29,7 @@ notes. With the wrapper's content-addressed exe cache a warm `-sea` build is a
 ~5 ms copy, and `SEA_FNCACHE` reuses machine code for unchanged functions on a
 source edit.
 
-The same runs also resolve the old `bell/docs/review_2026-10-20.md` concern that
+The same runs also resolve the old `atoy/docs/review_2026-10-20.md` concern that
 the sea build died in `stb_truetype`: `-sea shot editor` now completes with
 `preview target 1100 x 640` and `editor closed after 40 frames`, matching the
 TCC-built editor. That review is a dated snapshot, not current status.
@@ -38,12 +38,12 @@ The figures below are retained as the history of the phase-timing work.
 
 ## Historical: 2026-10-18 session
 
-Target: tcc compiles the bell editor TU (`bell/output/main.c`) in ~135ms.
+Target: tcc compiles the atoy editor TU (`atoy/output/main.c`) in ~135ms.
 Start: sea took ~4.2s end to end. Now: ~2.5s (6.1MB TU) / ~1.5s (3MB TU).
 
 ## Session 2 (2026-10-18, continued)
 
-NOTE: bell/output/main.c flips between ~3.0MB and ~6.1MB as bell rebuilds;
+NOTE: atoy/output/main.c flips between ~3.0MB and ~6.1MB as atoy rebuilds;
 all Session-2 numbers below are on a pinned 3.0MB snapshot
 (`/tmp/opencode/bench/main-3m.c`, 1.03M IR, 31MB asm) unless noted.
 Medians of 3 `TestPhaseTiming` runs (Go 1.27, Ryzen 9 5900X, 24 threads).
@@ -62,7 +62,7 @@ Final check (end of session, same 3MB snapshot):
 `BenchmarkCompileEditor` (compile-only, no assemble): 1027ms / 9.2M allocs
 → **471ms / 5.7M allocs (2.2x, -38% allocs)**. Phase medians: PP ~105,
 Parse ~100, Select ~80, RA ~90, Emit ~85, Asm ~280 ≈ 740ms + ~140ms link.
-(Live bell headers drift during measurement; back-to-back A/B only.)
+(Live atoy headers drift during measurement; back-to-back A/B only.)
 
 Correctness: `go test -count=1 ./...` green throughout;
 `TestFastAsmSmall/Editor` pass (byte-identity vs GNU as holds);
@@ -160,7 +160,7 @@ Speed: 3MB snapshot compile-only now **471ms / 5.7M allocs** (session 2:
 1027ms / 9.2M). Live 3d-demo TU (`demos/3d/main.c`, 3.0MB) compiles
 end-to-end in **~1.9s** including assemble + link.
 
-Correctness — five miscompiles found via bell end-to-end testing, all fixed:
+Correctness — five miscompiles found via atoy end-to-end testing, all fixed:
 
 1. **Preprocessor signature scraping** (`preprocessor.go`): non-declaration
    lines like raymath.h's `float z1 = sinf(roll*0.5f);` were recorded as

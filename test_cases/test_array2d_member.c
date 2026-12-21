@@ -1,5 +1,5 @@
 /* Multi-dimensional array members: text[l] must decay to the address of
- * the l-th row, not load its first element. Bell's localization table
+ * the l-th row, not load its first element. Atoy's localization table
  * (glue_loc.h AhoyLocRow.text[LANGS][512]) hit this as a null memcpy. */
 #include <stdio.h>
 #include <string.h>

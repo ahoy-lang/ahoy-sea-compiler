@@ -572,7 +572,7 @@ func (cp *CompilerPipeline) Compile() error {
 	// and trips the limiter harder, actually slowing parse 416→769ms
 	// in measurement). 400 halves GC CPU vs 100 without overshoot.
 	// Large unity TUs have a very high allocation rate. GOGC=400 was the
-	// old default; measured on the 15MB bell editor unity, 800 cuts GC
+	// old default; measured on the 15MB atoy editor unity, 800 cuts GC
 	// CPU by ~5% of wall with the same peak RSS (the 3GB soft limit still
 	// binds). SEA_GCPERCENT overrides for experiments.
 	gcPercent := 800
@@ -919,7 +919,7 @@ func (cp *CompilerPipeline) ldDirect(objFile, outputBinary string) bool {
 		commonStdio = ObjHasCommonStdio(objFile)
 	}
 	// SEA_LD overrides for experiments; lld is ~20ms faster than gold on
-	// the bell editor link. lld's default library search omits the distro
+	// the atoy editor link. lld's default library search omits the distro
 	// multiarch dirs, so the generic -L flags below are added for it.
 	if want := os.Getenv("SEA_LD"); want != "" {
 		if p, err := exec.LookPath(want); err == nil {
@@ -969,13 +969,13 @@ func (cp *CompilerPipeline) ldDirect(objFile, outputBinary string) bool {
 	// crtend crtn. crtbegin.o defines the hidden `__dso_handle` that
 	// libstdc++/box2d/box3d objects reference; without it ld.gold fails
 	// with "hidden symbol `__dso_handle' is not defined locally" and we
-	// fall back to the much slower gcc driver (~200ms extra on bell).
+	// fall back to the much slower gcc driver (~200ms extra on atoy).
 	args := []string{
 		"-m", "elf_x86_64", "--hash-style=gnu", "--as-needed",
 		"-dynamic-linker", dynlinker, "-no-pie", "-z", "relro",
 	}
 	if useLLD {
-		// Four linker threads measured fastest for Bell's archive set on
+		// Four linker threads measured fastest for Atoy's archive set on
 		// the 12-core host; lld's higher defaults add scheduling overhead.
 		threads := runtime.GOMAXPROCS(0)
 		if threads > 4 {
@@ -1081,12 +1081,12 @@ func (cp *CompilerPipeline) linkWithGCC(gccArgs []string, outputBinary string, s
 	}
 	// tcc philosophy: undefined symbols are a link-time non-event (they
 	// only matter if actually called at runtime; tcc binaries resolve
-	// lazily too). Bell's box2d/box3d archives reference assert hooks
+	// lazily too). Atoy's box2d/box3d archives reference assert hooks
 	// the app never defines, and tcc links them fine.
 	gccArgs = append(gccArgs, "-Wl,--unresolved-symbols=ignore-all")
 
 	// Add Raylib library flags. The default clibs/raylib is only used
-	// when the caller did not supply their own raylib archive (e.g. bell
+	// when the caller did not supply their own raylib archive (e.g. atoy
 	// passes ../ahoy/repos/raylib/src/libraylib.a, whose rmodels.o differs
 	// from the stale clibs one and avoids its strict face-count assert).
 	hasRaylibLib := false

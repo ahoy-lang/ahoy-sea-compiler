@@ -4214,7 +4214,7 @@ func escapeString(s string) string {
 	s = strings.ReplaceAll(s, "\\\\t", "\\t")
 	s = strings.ReplaceAll(s, "\\\\r", "\\r")
 	s = strings.ReplaceAll(s, "\\\\0", "\\0")
-	// Vertical-tab and form-feed (and bell/backspace) were missing:
+	// Vertical-tab and form-feed (and atoy/backspace) were missing:
 	// without these, " \t\n\v\f\r" became " \t\n\\v\\f\r" (8 bytes
 	// containing literal 'v'/'f'), making nsvg__isspace('v') true and
 	// truncating the <svg> tag to <s> (w=0 h=0, then SIGSEGV on bad

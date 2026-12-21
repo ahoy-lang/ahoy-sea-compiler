@@ -291,7 +291,7 @@ func (o *ObjectFile) WriteELF(path string) error {
 		if len(sc.name) > 6 && sc.name[:6] == ".rela." {
 			target := sc.name[5:]
 			// 24 bytes per Elf64_Rela: pre-size once instead of growing
-			// the slice ~20 times on the 180k-reloc bell object.
+			// the slice ~20 times on the 180k-reloc atoy object.
 			relocs := relBySec[target]
 			buf := make([]byte, 0, len(relocs)*24)
 			for _, r := range relocs {

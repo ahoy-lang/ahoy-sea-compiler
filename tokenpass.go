@@ -1816,7 +1816,7 @@ func (t *tpCompiler) stmtDecl() error {
 		if isStatic {
 			// Static initializer runs once at load time, not per call. BSS is
 			// already zeroed; for non-constant initializers we conservatively
-			// skip (bell's static scalars are all zero/bool flags).
+			// skip (atoy's static scalars are all zero/bool flags).
 			t.skipToSemicolon()
 			return t.expect(SEMICOLON)
 		}
@@ -1983,7 +1983,7 @@ func (t *tpCompiler) stmtDoWhile() error {
 }
 
 // tpCaseConst resolves a case label expression to a signed integer constant.
-// Case labels in bell's generated C are enum constants or integer literals.
+// Case labels in atoy's generated C are enum constants or integer literals.
 func (t *tpCompiler) tpCaseConst() (int64, bool) {
 	if t.at(NUMBER) {
 		lex := t.cur().Lexeme
@@ -6208,7 +6208,7 @@ func (t *tpCompiler) run() error {
 			// A function the token backend cannot compile (GNU asm, unions,
 			// float code in header helpers, complex pointer arithmetic).
 			// Emitting a zero-returning stub here used to "help the link"
-			// but silently broke real programs: on bell's unity TU hundreds
+			// but silently broke real programs: on atoy's unity TU hundreds
 			// of live runtime helpers became no-ops, which showed up as a
 			// black editor window. Dead static helpers are already skipped
 			// above, so anything that reaches this point is actually used.

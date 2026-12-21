@@ -15,11 +15,11 @@ func TestPhaseTiming(t *testing.T) {
 	options := CompilerOptions{
 		OptimizationLevel: 0,
 		IncludePaths: []string{
-			"../bell/repos",
-			"../bell/repos/box2d/include",
-			"../bell/repos/box3d/include",
-			"../bell/repos/SDL3/include",
-			"../bell/output",
+			"../atoy/repos",
+			"../atoy/repos/box2d/include",
+			"../atoy/repos/box3d/include",
+			"../atoy/repos/SDL3/include",
+			"../atoy/output",
 			"../ahoy/repos/raylib/src",
 		},
 		Defines: []string{"BACKEND_RAYLIB"},

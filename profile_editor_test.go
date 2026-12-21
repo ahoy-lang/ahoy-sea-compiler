@@ -6,10 +6,10 @@ import (
 )
 
 // BenchmarkCompileEditor runs the full front/mid/back pipeline on the real
-// bell editor C output (88k lines, 6.1MB). It is the end-to-end measure for
+// atoy editor C output (88k lines, 6.1MB). It is the end-to-end measure for
 // the tcc-parity work: tcc does the same input in ~135ms.
 func BenchmarkCompileEditor(b *testing.B) {
-	src, err := os.ReadFile("../bell/output/main.c")
+	src, err := os.ReadFile("../atoy/output/main.c")
 	if err != nil {
 		b.Skip("no main.c:", err)
 	}
@@ -17,11 +17,11 @@ func BenchmarkCompileEditor(b *testing.B) {
 		OptimizationLevel: 0,
 		Verbose:           false,
 		IncludePaths: []string{
-			"../bell/repos",
-			"../bell/repos/box2d/include",
-			"../bell/repos/box3d/include",
-			"../bell/repos/SDL3/include",
-			"../bell/output",
+			"../atoy/repos",
+			"../atoy/repos/box2d/include",
+			"../atoy/repos/box3d/include",
+			"../atoy/repos/SDL3/include",
+			"../atoy/output",
 			"../ahoy/repos/raylib/src",
 		},
 		Defines: []string{"BACKEND_RAYLIB"},
@@ -30,7 +30,7 @@ func BenchmarkCompileEditor(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		cp := NewCompilerPipeline(string(src), options)
-		cp.sourceFile = "../bell/output/main.c"
+		cp.sourceFile = "../atoy/output/main.c"
 		if err := cp.Compile(); err != nil {
 			b.Fatal(err)
 		}
@@ -40,23 +40,23 @@ func BenchmarkCompileEditor(b *testing.B) {
 // TestIRStats reports how many IR instructions each opcode accounts for, so we
 // can see what dominates the 1.6M-instruction stream.
 func TestIRStats(t *testing.T) {
-	src, err := os.ReadFile("../bell/output/main.c")
+	src, err := os.ReadFile("../atoy/output/main.c")
 	if err != nil {
 		t.Skip("no main.c:", err)
 	}
 	options := CompilerOptions{
 		IncludePaths: []string{
-			"../bell/repos",
-			"../bell/repos/box2d/include",
-			"../bell/repos/box3d/include",
-			"../bell/repos/SDL3/include",
-			"../bell/output",
+			"../atoy/repos",
+			"../atoy/repos/box2d/include",
+			"../atoy/repos/box3d/include",
+			"../atoy/repos/SDL3/include",
+			"../atoy/output",
 			"../ahoy/repos/raylib/src",
 		},
 		Defines: []string{"BACKEND_RAYLIB"},
 	}
 	cp := NewCompilerPipeline(string(src), options)
-	cp.sourceFile = "../bell/output/main.c"
+	cp.sourceFile = "../atoy/output/main.c"
 	if err := cp.Compile(); err != nil {
 		t.Fatal(err)
 	}

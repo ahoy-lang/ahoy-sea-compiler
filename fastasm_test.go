@@ -307,9 +307,9 @@ func TestFastAsmEditor(t *testing.T) {
 	// Best effort: link with the real backend libraries if present.
 	var libs []string
 	for _, l := range []string{
-		"/home/lee/Documents/ahoy-lang/bell/repos/SDL3/build/libSDL3.a",
-		"/home/lee/Documents/ahoy-lang/bell/repos/box2d/lib/linux/libbox2d.a",
-		"/home/lee/Documents/ahoy-lang/bell/repos/box3d/lib/linux/libbox3d.a",
+		"/home/lee/Documents/ahoy-lang/atoy/repos/SDL3/build/libSDL3.a",
+		"/home/lee/Documents/ahoy-lang/atoy/repos/box2d/lib/linux/libbox2d.a",
+		"/home/lee/Documents/ahoy-lang/atoy/repos/box3d/lib/linux/libbox3d.a",
 		"/home/lee/Documents/clibs/raylib/src/libraylib.a",
 		"/home/lee/Documents/ahoy/repos/raylib/src/libraylib.a",
 	} {

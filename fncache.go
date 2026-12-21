@@ -1,6 +1,6 @@
 // Function-level codegen cache for the AST single-pass backend.
 //
-// Codegen is the largest remaining cold-compile phase (~240ms on bell's
+// Codegen is the largest remaining cold-compile phase (~240ms on atoy's
 // 12MB unity). Most functions don't change when one Ahoy file is edited,
 // so their emitted text/relocations can be reused. The key is a hash of
 // the function's signature + body tokens (computed during parsing) plus

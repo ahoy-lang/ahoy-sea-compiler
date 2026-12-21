@@ -496,7 +496,7 @@ func (f *funcState) exLValType(n *ASTNode) (CType, bool) {
 			// Single-dim array: the element itself (no deref), even when
 			// that element is itself a pointer (arrays of pointers).
 			// Only genuine pointers need pointee resolution: IsPtr
-			// alone can't tell them apart (bell: global/local arrays
+			// alone can't tell them apart (atoy: global/local arrays
 			// of opaque struct pointers).
 			if f.exBaseIsArray(base) {
 				return t, true
@@ -524,7 +524,7 @@ func (f *funcState) exLValType(n *ASTNode) (CType, bool) {
 			// after one index: `char text[8][512]` gives `text[l]` is
 			// `char[512]`. Keep the decayed pointer type so exLValLoad
 			// takes the address instead of loading the first element
-			// (bell's AhoyLocRow.text[l] memcpy destination).
+			// (atoy's AhoyLocRow.text[l] memcpy destination).
 			if base.Type == NodeMemberAccess && len(base.Children) > 0 {
 				if st, ok := f.memStructNameOf(base.Children[0], base.IsPointer); ok {
 					if _, _, _, mdims, ok := memMemberInfo(f.sp, st, base.MemberName); ok && len(mdims) > 1 {
@@ -890,7 +890,7 @@ func (f *funcState) exIsArrayName(name string, lv *LocalVar) bool {
 		}
 	}
 	// File-scope arrays live only in the TU table (MEM's genDataInit);
-	// without this, globals decay to scalar loads (bell's ahoy_glue_dir).
+	// without this, globals decay to scalar loads (atoy's ahoy_glue_dir).
 	if g, ok := f.sp.globals[name]; ok && g != nil && len(g.Dims) > 0 {
 		if lv != nil {
 			lv.isArray = true
@@ -1931,7 +1931,7 @@ func (f *funcState) exAssignOpMode(baseop string, lhs, rhs *ASTNode, n *ASTNode,
 	// the load and the store. exPinAddr returns the slot that HOLDS the
 	// pointer, not the target address; using it directly as the load/store
 	// address made `arr[i] op= v` update the pointer temporary instead of
-	// the element (so e.g. `caps[h] *= 2` never advanced, hanging the Bell
+	// the element (so e.g. `caps[h] *= 2` never advanced, hanging the Atoy
 	// scene-save buffer grow loop).
 	//
 	// Do NOT keep the pointer in a scratch register across exArith: `/` and
@@ -1958,7 +1958,7 @@ func (f *funcState) exAssignOpMode(baseop string, lhs, rhs *ASTNode, n *ASTNode,
 // chain) must be pinned BEFORE the conversion: converting an int constant to
 // char/bool materialises it through the scratch dispenser, which can hand out
 // the same register the address lives in. That clobbered `px[idx] = 255` into
-// storing to address 255 (Bell's light2d texture builder). The pinned slot is
+// storing to address 255 (Atoy's light2d texture builder). The pinned slot is
 // frame-stable, so the pointer is reloaded after conversion and used at once.
 func (f *funcState) exAssignStore(a Addr, v SVal, ty CType, n *ASTNode) SVal {
 	return f.exAssignStoreMode(a, v, ty, n, true)
@@ -2674,7 +2674,7 @@ func (f *funcState) exCallArgs(argNodes []*ASTNode, name string, fixed []string,
 					// register-based address live across later argument
 					// evaluation; WHITE/colours clobbered it and
 					// DrawTexturePro read the struct through 0xff
-					// (Bell light2d blit).
+					// (Atoy light2d blit).
 					args = append(args, f.exStructArgCopy(v))
 				}
 				continue
@@ -2695,7 +2695,7 @@ func (f *funcState) exCallArgs(argNodes []*ASTNode, name string, fixed []string,
 // by-pointer passing (sea internal ABI for >16-byte structs on internal
 // calls). The address is spilled to a temp slot immediately (KMem, not
 // KReg): a bare register would be clobbered by subsequent argument
-// evaluation before emitCall's phase-1 spill runs (bell cam3_apply bug).
+// evaluation before emitCall's phase-1 spill runs (atoy cam3_apply bug).
 func (f *funcState) exStructAddr(v SVal) SVal {
 	a := v.Mem
 	a.Size = 8

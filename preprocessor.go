@@ -75,7 +75,7 @@ func NewPreprocessor() *Preprocessor {
 	p.defines["SEEK_CUR"] = "1"
 	p.defines["SEEK_END"] = "2"
 	// <time.h> clock ids from the skipped header (glibc values).
-	// bell's perf.h times passes with clock_gettime(CLOCK_MONOTONIC, &ts).
+	// atoy's perf.h times passes with clock_gettime(CLOCK_MONOTONIC, &ts).
 	p.defines["CLOCK_REALTIME"] = "0"
 	p.defines["CLOCK_MONOTONIC"] = "1"
 	p.defines["CLOCK_PROCESS_CPUTIME_ID"] = "2"
@@ -83,7 +83,7 @@ func NewPreprocessor() *Preprocessor {
 	p.defines["CLOCK_MONOTONIC_RAW"] = "4"
 	p.defines["CLOCK_BOOTTIME"] = "7"
 	// POSIX fd + signal surrogates from skipped <unistd.h>/<signal.h>
-	// (bell's generated crash handler uses these directly).
+	// (atoy's generated crash handler uses these directly).
 	p.defines["STDIN_FILENO"] = "0"
 	p.defines["STDOUT_FILENO"] = "1"
 	p.defines["STDERR_FILENO"] = "2"
@@ -94,7 +94,7 @@ func NewPreprocessor() *Preprocessor {
 	p.defines["W_OK"] = "2"
 	p.defines["R_OK"] = "4"
 	// <fcntl.h> open flags (header skipped; glibc values). Not yet used
-	// by bell but cheap insurance against the same undefined-variable
+	// by atoy but cheap insurance against the same undefined-variable
 	// class of failure.
 	p.defines["O_RDONLY"] = "0"
 	p.defines["O_WRONLY"] = "1"
@@ -183,7 +183,7 @@ func NewPreprocessor() *Preprocessor {
 	// their glibc numeric values (first enumerator = 0, incrementing;
 	// *_NP aliases map onto the POSIX names). Covers code such as
 	// pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) in
-	// bell's engine/glue.h (ahoy_anim_request).
+	// atoy's engine/glue.h (ahoy_anim_request).
 	p.defines["PTHREAD_CREATE_JOINABLE"] = "0"
 	p.defines["PTHREAD_CREATE_DETACHED"] = "1"
 	p.defines["PTHREAD_MUTEX_TIMED_NP"] = "0"
@@ -238,7 +238,7 @@ func NewPreprocessor() *Preprocessor {
 	// Standard predefined macros (C17 hosted-ish): headers key bool,
 	// stdint and feature paths off these. Deliberately NOT defining
 	// __GNUC__/__clang__ (their branches need GNU extensions we lack).
-	// Bell's generated header uses native _Thread_local for arena globals;
+	// Atoy's generated header uses native _Thread_local for arena globals;
 	// the Sea compiler now emits local-exec TLS for them.
 	// glibc <unistd.h> sysconf names (header skipped). x86-64 Linux values.
 	p.defines["_SC_NPROCESSORS_ONLN"] = "84"
@@ -1367,7 +1367,7 @@ func (p *Preprocessor) processSegment(source string) (string, error) {
 
 func (p *Preprocessor) process(source string, persistCond bool) (string, error) {
 	// RAM guard: refuse pathological inputs up front instead of growing
-	// toward 40GB. Real TUs: bell.c is 138KB source -> 3.6MB
+	// toward 40GB. Real TUs: atoy.c is 138KB source -> 3.6MB
 	// preprocessed; gridstone unity is ~7MB. 32MB source / 64MB output
 	// is 4-8x headroom; beyond that is a runaway include/macro loop.
 	const maxPPSource = 32 << 20
@@ -1478,7 +1478,7 @@ func (p *Preprocessor) process(source string, persistCond bool) (string, error) 
 		if isDirective {
 			trimmed = strings.TrimSpace(line)
 			// #line/#pragma have no case in the directive switch below
-			// (they are ignored). The generated bell unity has ~36k
+			// (they are ignored). The generated atoy unity has ~36k
 			// #line lines; skip the Fields allocation for all of them.
 			if trimmed == "#line" || strings.HasPrefix(trimmed, "#line ") ||
 				trimmed == "#pragma" || strings.HasPrefix(trimmed, "#pragma ") {
@@ -1780,7 +1780,7 @@ func (p *Preprocessor) processInclude(filename string, quoted bool) (string, err
 	// Canonicalize for the cycle guard: the same file requested under
 	// different spellings ("x.h" vs "./x.h" vs absolute) must still
 	// hit the guard, or two headers including each other recurse forever
-	// (this OOMed the machine on bell's headers).
+	// (this OOMed the machine on atoy's headers).
 	if abs, err := filepath.Abs(fullPath); err == nil {
 		fullPath = abs
 	}
@@ -1805,7 +1805,7 @@ func (p *Preprocessor) processInclude(filename string, quoted bool) (string, err
 	// Push this file's directory for relative nested includes.
 	// RAM guard: cap include nesting depth (a cycle that escapes the
 	// processed-guard, e.g. via symlinked spellings, recursed until the
-	// machine OOMed on bell's headers). 64 is far above any real depth.
+	// machine OOMed on atoy's headers). 64 is far above any real depth.
 	if len(p.dirStack) > 64 {
 		return "", fmt.Errorf("include nesting too deep (possible cycle) at %s", filename)
 	}
@@ -1832,7 +1832,7 @@ func joinLogicalLines(source string) string {
 
 // startsWithDirective is the hot check in joinLogicalLinesSlice: unlike
 // HasPrefix(TrimSpace(line), "#") it never scans trailing whitespace and
-// never allocates a substring header (190k lines on the bell unity TU).
+// never allocates a substring header (190k lines on the atoy unity TU).
 func startsWithDirective(line string) bool {
 	i := 0
 	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
@@ -1895,7 +1895,7 @@ func joinLogicalLinesSlice(lines []string) []string {
 
 // stripLineComment removes a // comment honoring string literals. Scans
 // inline instead of allocating a masked copy of every line (the old
-// maskStrings call was ~7% of preprocessor time on the bell unity).
+// maskStrings call was ~7% of preprocessor time on the atoy unity).
 func stripLineComment(s string) string {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -2017,7 +2017,7 @@ func parenDepth(s string) int {
 // expansion in phase 4 — matching C). Newlines are preserved exactly so
 // line numbers survive. Contents of strings/chars are untouched, so
 // apostrophes in comments can no longer corrupt string-aware matching
-// (e.g. `bell's` masking everything to the next quote).
+// (e.g. `atoy's` masking everything to the next quote).
 // splitCleanedLines fuses joinContinuedLines + stripComments + Split into
 // one scan: C translation phase 2 continuations are removed, // and /* */
 // comments are blanked (newlines preserved), then the buffer is split.
@@ -2147,7 +2147,7 @@ func stripComments(source string) string {
 		if c == '/' && i+1 < n && (source[i+1] == '/' || source[i+1] == '*') {
 			// Copy the run of ordinary text before the comment in one
 			// WriteString instead of one WriteByte per byte (the old path
-			// wrote ~15MB byte-by-byte on the bell unity).
+			// wrote ~15MB byte-by-byte on the atoy unity).
 			out.WriteString(source[start:i])
 			if source[i+1] == '/' {
 				// Line comment: skip to newline (keep the newline).
@@ -2367,7 +2367,7 @@ func includePathToken(directive []string) string {
 func (p *Preprocessor) expandMacros(line string) string {
 	// No lock: Process is single-threaded (all defines/undefs happen on
 	// this goroutine); the old per-line RLock cost ~10ms of atomics on
-	// the bell TU for zero benefit. Public Define/IsDefined keep their
+	// the atoy TU for zero benefit. Public Define/IsDefined keep their
 	// locks for callers on other goroutines.
 
 	// Fast path: most lines reference no macro at all. Single inline scan
@@ -2462,7 +2462,7 @@ func (p *Preprocessor) scanHasMacro(masked string) bool {
 func (p *Preprocessor) expandPass(line string) (string, bool) {
 	// Quote-aware single pass: copy string/char literals verbatim instead
 	// of allocating a masked copy of the whole line (maskStrings was ~21%
-	// of preprocessor time on the bell unity, mostly on quoted lines).
+	// of preprocessor time on the atoy unity, mostly on quoted lines).
 	var b strings.Builder
 	b.Grow(len(line) + 8)
 	i := 0
@@ -3150,7 +3150,7 @@ func (p *Preprocessor) parseFunctionDeclaration(line string) {
 	// types: leaving one in the spelling makes ctypeOf fail, which silently
 	// downgraded `B2_API b2WorldDef b2DefaultWorldDef(void)` to a scalar
 	// return. Sea then skipped the SysV sret pointer and Box2D wrote 96
-	// bytes through a garbage RDI (Bell phys2d_init crash).
+	// bytes through a garbage RDI (Atoy phys2d_init crash).
 	funcName := parts[len(parts)-1]
 	retParts := parts[:len(parts)-1]
 	for len(retParts) > 1 && isAPIMacroToken(retParts[0]) {
@@ -3166,7 +3166,7 @@ func (p *Preprocessor) parseFunctionDeclaration(line string) {
 	// libc math tables) downstream. Observed harm: `float z1 =
 	// sinf(roll*0.5f);` in raymath.h recorded sinf as returning
 	// "float z1 =" with param "roll*0.5f", which zeroed every 3D light
-	// direction and rotation in bell (calls read rax instead of xmm0,
+	// direction and rotation in atoy (calls read rax instead of xmm0,
 	// args went in rdi instead of xmm0).
 	if strings.Contains(beforeParen, "=") {
 		return

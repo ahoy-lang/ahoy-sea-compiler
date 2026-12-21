@@ -129,7 +129,7 @@ func NewLexer(source string) *Lexer {
 
 func lookupKeyword(lexeme string) (TokenType, bool) {
 	// Switch is faster than the old map[string]TokenType hash per
-	// identifier (~400k lookups on the bell TU) and has no read-lock.
+	// identifier (~400k lookups on the atoy TU) and has no read-lock.
 	switch lexeme {
 	case "int":
 		return INT, true
@@ -699,7 +699,7 @@ func allTokensParallel(source string) []Token {
 
 func (l *Lexer) allTokensSerial() []Token {
 	// Preallocate: dense generated code runs ~1 token per 3 bytes;
-	// real TUs (headers + long lines) run ~1 per 8-10 (bell unity 13MB
+	// real TUs (headers + long lines) run ~1 per 8-10 (atoy unity 13MB
 	// -> 2M tokens). len/3 over-reserves 2-3x on large TUs (103MB memset
 	// for unity); len/4 is the sweet spot (dense still grows once, large
 	// saves 25MB zeroing + GC). Cap keeps pathological inputs bounded.
@@ -708,7 +708,7 @@ func (l *Lexer) allTokensSerial() []Token {
 		want = 8000000
 	}
 	tokens := make([]Token, 0, want)
-	// Safety cap against a runaway lexer. Bell's generated TU is ~1.8M
+	// Safety cap against a runaway lexer. Atoy's generated TU is ~1.8M
 	// tokens, so keep plenty of headroom (2M used to truncate the stream
 	// deep inside a function, yielding a bogus "expected }" parse error
 	// at a fake EOF). 8M tokens (~192MB) is the hard ceiling: beyond it

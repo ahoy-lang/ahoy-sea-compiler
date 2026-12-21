@@ -1284,7 +1284,7 @@ func (is *InstructionSelector) derefHomeType(inner *ASTNode) string {
 	// Casts: *(T*)expr names its pointee explicitly. Without this,
 	// *p = structval through a cast address (e.g. ahoy-gen'd
 	// *(Node*)arr->data[i] = n) fell back to an 8-byte scalar store
-	// and silently dropped the struct tail (bell process scripts lost
+	// and silently dropped the struct tail (atoy process scripts lost
 	// every node write-back: HUD text, orbiter positions, timers).
 	if inner.Type == NodeCast {
 		return trimPtr(inner.DataType)
@@ -1316,7 +1316,7 @@ func (is *InstructionSelector) convertForHome(v *Operand, homeType string) *Oper
 	// Address constants (string literals, function names — Operand Type
 	// "label") are address VALUES, not lvalues: integer conversions must
 	// not load from the label. (intptr_t)"" used to compile to movslq of
-	// the literal's first four bytes (bell's search field then held rodata
+	// the literal's first four bytes (atoy's search field then held rodata
 	// junk like 'NUR\0' → strcmp ran off unmapped memory).
 	if v.Type == "label" {
 		return v
@@ -3029,7 +3029,7 @@ var libcDoubleRet = map[string]bool{
 	"fabs": true, "fma": true,
 	// String-to-double conversions (also skipped <stdlib.h>). Without
 	// these, atof("40") read rax (0) instead of xmm0 (40.0), which zeroed
-	// bell's editor settings and every scene coordinate parsed with atof.
+	// atoy's editor settings and every scene coordinate parsed with atof.
 	"atof": true, "strtod": true,
 }
 
@@ -5398,7 +5398,7 @@ func (is *InstructionSelector) selectExpression(node *ASTNode) (*Operand, error)
 				if srcAddr == nil && arg.Type == "temp" && is.structDefSize(arg.DataType) > 0 {
 					// Struct-value temp with no address (e.g. the
 					// `.rotation` member of a large-struct call result
-					// in bell's ahoy_model_bone_* helpers): the loaded
+					// in atoy's ahoy_model_bone_* helpers): the loaded
 					// value lives in the temp's register/stack slot.
 					// At emission, OpLoadAddr resolves a spilled temp
 					// to its spill address (the same leaq path as

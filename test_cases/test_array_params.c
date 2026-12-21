@@ -2,7 +2,7 @@
  * `float vp[16]` is `float *vp`, `Plane out[6]` is `Plane *out`.
  * The sea compiler used to keep the element type, so the callee read
  * xmm registers while the caller passed GP pointer regs -> SIGSEGV at
- * the first out[i] store (bell's ahoy_frustum_from_view_proj). */
+ * the first out[i] store (atoy's ahoy_frustum_from_view_proj). */
 #include <stdio.h>
 
 typedef struct { float nx, ny, nz, d; } Plane;

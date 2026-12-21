@@ -6,7 +6,7 @@ import (
 )
 
 // BenchmarkCompileSnap mirrors BenchmarkCompileEditor on the pinned 3MB
-// snapshot (bell/output/main.c flips size as bell rebuilds).
+// snapshot (atoy/output/main.c flips size as atoy rebuilds).
 func BenchmarkCompileSnap(b *testing.B) {
 	src, err := os.ReadFile("/tmp/opencode/bench/main-3m.c")
 	if err != nil {
@@ -16,11 +16,11 @@ func BenchmarkCompileSnap(b *testing.B) {
 		OptimizationLevel: 0,
 		Verbose:           false,
 		IncludePaths: []string{
-			"../bell/repos",
-			"../bell/repos/box2d/include",
-			"../bell/repos/box3d/include",
-			"../bell/repos/SDL3/include",
-			"../bell/output",
+			"../atoy/repos",
+			"../atoy/repos/box2d/include",
+			"../atoy/repos/box3d/include",
+			"../atoy/repos/SDL3/include",
+			"../atoy/output",
 			"../ahoy/repos/raylib/src",
 		},
 		Defines: []string{"BACKEND_RAYLIB"},

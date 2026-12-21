@@ -1,6 +1,6 @@
 // Regression test: <dlfcn.h> is stubbed by the sea preprocessor (system
 // headers are deliberately not inlined), so the RTLD_* mode flags must be
-// provided as builtins with exact glibc values. bell's Auto-LOD glue code
+// provided as builtins with exact glibc values. atoy's Auto-LOD glue code
 // passes RTLD_LAZY to dlopen; without the builtin the TU fails with
 // "undefined variable: RTLD_LAZY".
 #include <dlfcn.h>

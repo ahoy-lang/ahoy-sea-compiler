@@ -9,7 +9,7 @@ import (
 
 // Regression: exAssignOp pinned the lvalue address in a frame slot but then
 // used the slot itself as the target. `caps[h] *= 2` updated the pointer
-// temporary, leaving the element unchanged; the Bell scene-save grow loop
+// temporary, leaving the element unchanged; the Atoy scene-save grow loop
 // therefore spun forever in the -sea editor. Every lvalue shape goes through
 // the same path, so cover indexed globals, pointer derefs, floats, bytes and
 // struct members.

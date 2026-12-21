@@ -435,7 +435,7 @@ func NewParserFromTokens(tokens []Token) *Parser {
 	typedefs["nlink_t"] = "unsigned long"
 	typedefs["blksize_t"] = "long"
 	typedefs["blkcnt_t"] = "long"
-	// signal.h types from skipped system headers (bell's crash handler
+	// signal.h types from skipped system headers (atoy's crash handler
 	// takes siginfo_t* and uses struct sigaction / sigset_t).
 	typedefs["sig_atomic_t"] = "int"
 	typedefs["siginfo_t"] = "struct siginfo_t"
@@ -499,7 +499,7 @@ func NewParserFromTokens(tokens []Token) *Parser {
 	}
 
 	// struct timespec + struct stat from skipped <sys/stat.h> (exact
-	// glibc x86-64 layout; bell uses st.st_mtime/st_size via glue.h).
+	// glibc x86-64 layout; atoy uses st.st_mtime/st_size via glue.h).
 	p.structs["timespec"] = &StructDef{
 		Name: "timespec",
 		Members: []StructMember{
@@ -531,7 +531,7 @@ func NewParserFromTokens(tokens []Token) *Parser {
 		Align: 8,
 	}
 	// struct dirent from skipped <dirent.h> (exact glibc x86-64 layout;
-	// bell reads entry->d_name via glue.h).
+	// atoy reads entry->d_name via glue.h).
 	p.structs["dirent"] = &StructDef{
 		Name: "dirent",
 		Members: []StructMember{
@@ -545,7 +545,7 @@ func NewParserFromTokens(tokens []Token) *Parser {
 		Align: 8,
 	}
 	// struct sigaction / siginfo_t / sigset_t from skipped <signal.h>
-	// (exact glibc x86-64 layout; bell's crash handler installs handlers
+	// (exact glibc x86-64 layout; atoy's crash handler installs handlers
 	// via sigaction and reads info->si_addr / info->si_code).
 	p.structs["sigaction"] = &StructDef{
 		Name: "sigaction",
@@ -593,7 +593,7 @@ func NewParserFromTokens(tokens []Token) *Parser {
 		Align: 8,
 	}
 	// struct tm from skipped <time.h> (exact glibc x86-64 layout;
-	// bell's ahoy_std_clock_string reads lt->tm_hour/min/sec).
+	// atoy's ahoy_std_clock_string reads lt->tm_hour/min/sec).
 	p.structs["tm"] = &StructDef{
 		Name: "tm",
 		Members: []StructMember{
@@ -898,7 +898,7 @@ func (p *Parser) Parse() (*ASTNode, error) {
 	// Large-TU fast path: signatures sequential (fast, no body ASTs),
 	// bodies in parallel (90% of tokens). Threshold 50k tokens keeps tiny
 	// test TUs on the proven sequential path; gridstone unity (~100k
-	// tokens) and bell both go parallel. See parseFunctionSignatureRange +
+	// tokens) and atoy both go parallel. See parseFunctionSignatureRange +
 	// parseBodiesParallel. Zero-copy slices + per-worker tables (not
 	// per-task) keep overhead low.
 	// The earlier "parallel AST differs" note was re-validated on the
@@ -917,7 +917,7 @@ func (p *Parser) Parse() (*ASTNode, error) {
 	iterCount := 0
 	maxIter := 10000000 // 10 million - much higher limit
 	// RAM guard: a pathological TU must fail fast instead of growing
-	// Children/IR toward 40GB. Real TUs: bell ~3k top-level decls,
+	// Children/IR toward 40GB. Real TUs: atoy ~3k top-level decls,
 	// gridstone unity ~10k. 500k is 50x headroom.
 	const maxTopLevel = 500000
 
@@ -1693,7 +1693,7 @@ func (p *Parser) parseType() string {
 			p.current().Lexeme == "volatile" ||
 			p.current().Lexeme == "_Thread_local" || p.current().Lexeme == "__thread") {
 			// _Thread_local/__thread accepted but not implemented
-			// (single-threaded codegen; bell/stb only use it for
+			// (single-threaded codegen; atoy/stb only use it for
 			// failure strings). volatile is accepted and ignored
 			// (non-optimizing compiler: no reordering happens anyway).
 			typ += p.current().Lexeme + " "
@@ -2016,7 +2016,7 @@ func (p *Parser) parseStructBody(kind string, structName string, topLevel bool) 
 				// (to ;), the enclosing body (}) or EOF, then leave the
 				// declarator loop. Continuing here re-matched the same
 				// stop token forever when it was } or EOF (infinite loop
-				// in bell's box3d headers). The member-end check below
+				// in atoy's box3d headers). The member-end check below
 				// consumes a remaining ; and tolerates } / EOF.
 				for !p.match3(SEMICOLON, RBRACE, EOF) {
 					p.step()
@@ -2405,7 +2405,7 @@ func (p *Parser) parseFunction(name string, returnType string) (*ASTNode, error)
 		// is `AhoyPlane *out`. Keeping the scalar element type here makes
 		// the selector pass/settle them in XMM registers instead of the
 		// GP registers the caller uses for the pointer (an ABI mismatch
-		// that faults on the first array access, e.g. bell's
+		// that faults on the first array access, e.g. atoy's
 		// ahoy_frustum_from_view_proj). Decay once before skipping the
 		// brackets; multi-dimensional arrays only decay the outer one,
 		// which still yields an 8-byte pointer for codegen purposes.
@@ -2435,7 +2435,7 @@ func (p *Parser) parseFunction(name string, returnType string) (*ASTNode, error)
 
 		// Safety net: this loop must always consume at least one
 		// token, or an unhandled parameter shape (e.g. a parenthesized
-		// declarator) hangs the parser forever (bell/nsvg hung here).
+		// declarator) hangs the parser forever (atoy/nsvg hung here).
 		if p.pos == before {
 			p.step()
 		}

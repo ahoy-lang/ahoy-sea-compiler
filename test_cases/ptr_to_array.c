@@ -1,5 +1,5 @@
 /* Pointer-to-array declarators, casts, and indexing.
- * Regression for `char (*p)[N]` (bell's glue_runtime.h camera feed names):
+ * Regression for `char (*p)[N]` (atoy's glue_runtime.h camera feed names):
  * `p[i]` must scale by N, decay to the element pointer, and `p[i][j]` must
  * read the character without loading a pointer from the array object. */
 #include <stdio.h>

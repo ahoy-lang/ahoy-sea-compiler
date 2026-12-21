@@ -131,7 +131,7 @@ func (f *funcState) pushForInitLocals(init *ASTNode) func() {
 // they can be restored on exit. Without this, `{ int r; ... }` inside a
 // function that already has `Renderer r` leaves f.locals["r"] pointing at
 // the inner int; a later r.close() then calls through a garbage function
-// pointer (Bell 2D shutdown crash).
+// pointer (Atoy 2D shutdown crash).
 func (f *funcState) pushBlockLocals(n *ASTNode) func() {
 	var saved []savedLocal
 	var collect func(st *ASTNode)
@@ -749,7 +749,7 @@ func (f *funcState) spStmtReturn(n *ASTNode) error {
 		// 9-16-byte struct: SysV returns the two eightbytes in RAX:RDX.
 		// `v` is a KMem (struct local) from exIdentifier; load both halves.
 		// Without the RDX half the caller (exCollectCall) reads garbage
-		// in ret1/ret2, e.g. bell's `tree_panel_return` 4-int struct.
+		// in ret1/ret2, e.g. atoy's `tree_panel_return` 4-int struct.
 		if v.Kind != KMem {
 			return unsupported("small struct return value", n)
 		}
@@ -816,7 +816,7 @@ func (f *funcState) spStmtStore(dst Addr, v SVal, ty CType) {
 		}
 		// Byte traffic pins a fixed register, but never one that dst
 		// itself uses as base/index: reusing it would clobber the
-		// address being stored through (bell assets_load_texture crash:
+		// address being stored through (atoy assets_load_texture crash:
 		// value and base both ended up in R10).
 		vr := spStmtByteReg
 		for _, dr := range addrRegs(dst) {

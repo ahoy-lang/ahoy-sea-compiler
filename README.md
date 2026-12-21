@@ -3,7 +3,7 @@
 `ahoy-sea-compiler` (Sea) is a fast, non-optimising C compiler for
 Linux/x86-64 written in Go. It compiles the C emitted by the
 [Ahoy](https://github.com/ahoy-lang/ahoy) compiler for the
-[Bell](https://github.com/kyle-wannacott/bell) engine, including raylib,
+[Atoy](https://github.com/kyle-wannacott/atoy) engine, including raylib,
 SDL3, box2d, box3d and stb headers, without calling an external C compiler.
 
 It is also usable as a standalone C compiler and as an importable Go
@@ -15,7 +15,7 @@ the system `gcc`/`ld`.
 
 Sea is a practical, non-optimising compiler, not a complete ISO C
 implementation. The current tree passes its differential suite against GCC
-and compiles the ~460 KB Bell unity translation unit in roughly 0.2 s with
+and compiles the ~460 KB Atoy unity translation unit in roughly 0.2 s with
 the single-pass backend (see [Performance](#performance)).
 
 Three code-generation paths are available:
@@ -23,7 +23,7 @@ Three code-generation paths are available:
 | Backend | Flag | Shape | Notes |
 | --- | --- | --- | --- |
 | Classic | default for `.c` | Preprocess → parse → IR → register allocation → text assembly → built-in assembler | Most complete; parallel select/emit; graph-colouring or linear-scan allocation |
-| Single-pass | `-single-pass` | Preprocess → parse → direct x86-64 encoding (`spass`) | Fastest; TCC-style statement spilling; used by Bell's `bell-sea` wrapper |
+| Single-pass | `-single-pass` | Preprocess → parse → direct x86-64 encoding (`spass`) | Fastest; TCC-style statement spilling; used by Atoy's `atoy-sea` wrapper |
 | Token-pass | `-token-pass` | Token stream → direct encoding for a narrow subset; falls back to single-pass | Experimental; no AST for the supported slice |
 
 `-O0` is the only implemented optimisation level. `-O1`..`-O3` are accepted
@@ -33,7 +33,7 @@ but currently do not add optimisation passes.
 
 ```bash
 # Build the compiler. build.sh also detects a GOAMD64 level and can prefill
-# Bell's shared header cache when ../bell is present.
+# Atoy's shared header cache when ../atoy is present.
 ./build.sh
 
 # Compile and link a C program
@@ -54,17 +54,17 @@ When the output path is omitted the compiler writes `a.out` (or
 `ErrUnsupportedPlatform`; the CLI still preprocesses/parses but cannot
 produce a native executable.
 
-## Using Sea from Ahoy / Bell
+## Using Sea from Ahoy / Atoy
 
 Sea exposes the same driver interface as `ahoy-bin`, so it can be used as a
 drop-in compiler for generated Ahoy C:
 
 ```bash
-# From the bell repository
-AHOY_BIN=$PWD/../ahoy-sea-compiler/bell-sea ./run.sh editor
+# From the atoy repository
+AHOY_BIN=$PWD/../ahoy-sea-compiler/atoy-sea ./run.sh editor
 ```
 
-`bell-sea` asks the real `ahoy-bin` for the unity C, then invokes Sea with
+`atoy-sea` asks the real `ahoy-bin` for the unity C, then invokes Sea with
 `-single-pass` by default, enables the header cache and content-addressed
 executable cache, and reports the last C location after a crash. Set
 `AHOY_SEA_NO_SINGLE_PASS=1` to test the classic backend, or
@@ -85,7 +85,7 @@ without writing a temporary `.c` file. Relevant flags:
 
 ## Supported C
 
-The compiler covers the C used by Bell and its vendored libraries, including:
+The compiler covers the C used by Atoy and its vendored libraries, including:
 
 - `#include`, object/function-like macros, conditionals, `#pragma once`,
   include guards, `#`/`##`, variadic macros, `__VA_ARGS__`, `#line`,
@@ -121,11 +121,11 @@ to real inputs; linking still invokes `gcc`.
   correctly. Disable with `SEA_NO_HEADER_CACHE=1`.
 - **Function cache** (`SEA_FNCACHE=1`): reuses machine code for unchanged
   functions across source edits.
-- **Ahoy/executable cache** (`AHOY_SEA_NOCACHE=1` disables): Bell's wrapper
+- **Ahoy/executable cache** (`AHOY_SEA_NOCACHE=1` disables): Atoy's wrapper
   keys the linked executable by generated C, flags and inputs.
 - **Crash location**: `SEA_PROGRESS_FILE=/tmp/sea-progress` mirrors the
   current phase, include and C file/line into a small mmap'd file that
-  survives a panic/SIGSEGV. `bell-sea` enables it automatically and prints
+  survives a panic/SIGSEGV. `atoy-sea` enables it automatically and prints
   the last location after a failed build.
 
 ```text
@@ -139,7 +139,7 @@ CPU profiles are available with `SEA_CPUPROFILE=/tmp/sea.prof`.
 
 ## Performance
 
-Measured on an AMD Ryzen 9 5900X (24 threads, Go 1.27) against Bell's
+Measured on an AMD Ryzen 9 5900X (24 threads, Go 1.27) against Atoy's
 current `output/main.c` (463 KB, includes raylib/SDL3/box2d/box3d headers):
 
 | Path | Wall time |
@@ -169,7 +169,7 @@ go test -count=1 ./...
 # A single differential case on all three backends
 go test -count=1 -run 'TestCases/ptr_to_array' -v .
 
-# Benchmark compile-only editor TU (requires ../bell/output/main.c)
+# Benchmark compile-only editor TU (requires ../atoy/output/main.c)
 go test -run '^$' -bench BenchmarkCompileEditor -benchmem .
 ```
 

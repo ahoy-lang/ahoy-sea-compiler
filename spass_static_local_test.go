@@ -8,7 +8,7 @@ import (
 )
 
 // Regression: function-static locals must live in .bss/.data, not on the
-// frame. Bell's ahoy_xf_ok() returns a `static AhoyArray* a` guarded by a
+// frame. Atoy's ahoy_xf_ok() returns a `static AhoyArray* a` guarded by a
 // one-shot `static int ready`; with a frame slot each call rebuilt an empty
 // array, so a later `ok[i] = false` tripped Ahoy's bounds check.
 func TestSPassStaticLocalsPersist(t *testing.T) {

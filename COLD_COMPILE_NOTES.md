@@ -2,17 +2,17 @@
 
 ## Current result (2026-11-28)
 
-Sea now beats the Ahoy-reported TCC C-compile time on the current Bell editor
-unity file when the installed Bell PCH is used.
+Sea now beats the Ahoy-reported TCC C-compile time on the current Atoy editor
+unity file when the installed Atoy PCH is used.
 
-Matched benchmark on the exact 11.5MB `bell/output/bell_unity.c` produced by
+Matched benchmark on the exact 11.5MB `atoy/output/bell_unity.c` produced by
 `./run.sh shot editor -sea`:
 
 | Path | Wall time | Compiler-reported time |
 |---|---:|---:|
 | TCC direct compile + link | **244.2ms** | — |
-| Sea direct, installed Bell PCH | ~340–350ms | **285.6–288.9ms** |
-| Sea via `run.sh`, installed Bell PCH | ~2.6s end-to-end | **323.1ms** |
+| Sea direct, installed Atoy PCH | ~340–350ms | **285.6–288.9ms** |
+| Sea via `run.sh`, installed Atoy PCH | ~2.6s end-to-end | **323.1ms** |
 | Sea, all compiler caches empty | ~470–480ms | ~421–426ms |
 
 The Ahoy wrapper reports ~319ms for its TCC C compile. Sea's direct PCH compile
@@ -37,13 +37,13 @@ body, object, or executable cache is used.
 - Cached-header AST parsing overlaps body preprocessing/tokenization.
 - Single-pass linking skips the redundant 17MB common-stdio object re-read.
 - Source input and cached preprocessed headers use zero-copy string views.
-- `bell-sea` preserves the unity file's mtime when regeneration is byte
+- `atoy-sea` preserves the unity file's mtime when regeneration is byte
   identical, avoiding a needless layout-index miss.
 - Content-keyed preprocessed-header cache plus a tiny source-layout index.
   The index stores only a split offset and header-cache key, never program code.
 - Existing PCHs are reused; cache-cold compiles do **not** pay to build one.
   `SEA_HEADER_CACHE_BUILD=1 SEA_HEADER_CACHE_PREFILL=1` explicitly prefills.
-- `build.sh` generates the exact Bell editor/shot unity inputs and installs
+- `build.sh` generates the exact Atoy editor/shot unity inputs and installs
   their PCHs next to `ccompiler`. `SEA_SKIP_BELL_PCH=1` opts out.
 - Faster cache keys and `Stat`-based dependency validation.
 - Compact AST nodes, type-dispatched arena copies, deferred/guarded function
@@ -52,7 +52,7 @@ body, object, or executable cache is used.
 - Unreferenced local static-function ELF symbols are omitted.
 - ELF sections are written directly at their final offsets instead of copying
   the whole object through a second Go buffer.
-- lld uses four threads for Bell's archive set.
+- lld uses four threads for Atoy's archive set.
 - Array compound literals work in both single-pass and legacy IR backends,
   including sized/unsized/empty forms, pointer decay, and address-of-index use.
 

@@ -802,7 +802,7 @@ func (f *funcState) scratchReserved(reg int) bool {
 
 // reserveScratch marks registers as unavailable to the dispenser until
 // released. Copy loops call this on their base/index registers so the
-// per-chunk scratch picks can never clobber a live base (the bell
+// per-chunk scratch picks can never clobber a live base (the atoy
 // assets_load_model crash: round-robin re-issued a live base after ~9
 // chunks). Returns a release function for defer.
 func (f *funcState) reserveScratch(regs ...int) func() {
@@ -1694,7 +1694,7 @@ func (s *SPass) genTU(ast *ASTNode) error {
 	}
 	if len(errs) > 0 {
 		// Report every failing function (bring-up audit), not just the
-		// first: one bell run then lists the whole coverage gap.
+		// first: one atoy run then lists the whole coverage gap.
 		n := len(errs)
 		if n > 25 {
 			errs = append(errs[:25], fmt.Sprintf("... and %d more", n-25))

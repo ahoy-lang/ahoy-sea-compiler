@@ -7,7 +7,7 @@ import (
 )
 
 // Regression: a header-style `extern T name[];` followed by the real
-// definition in the same TU used to leave the symbol UND. Bell's
+// definition in the same TU used to leave the symbol UND. Atoy's
 // ahoy_shape_meshes hit this: the editor's first 3D preview dereferenced
 // address 0 in ahoy_caster_shape.
 func TestSPassExternThenDefinition(t *testing.T) {

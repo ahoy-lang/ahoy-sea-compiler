@@ -433,7 +433,7 @@ func (f *funcState) addrOf(n *ASTNode) Addr {
 		// Rvalue bases: call results (f()[i], f().x), arithmetic, etc.
 		// have no address — materialize into a temp home and address
 		// that. KMem values (struct rvalues) already have one.
-		// (Bell bring-up: box2d f().x accessors need this.)
+		// (Atoy bring-up: box2d f().x accessors need this.)
 		v := f.genRVal(n)
 		if v.Kind == KVoid {
 			panic(unsupported("address of void", n))

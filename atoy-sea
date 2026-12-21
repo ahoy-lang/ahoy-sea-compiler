@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# bell-sea: run a bell game with the *sea* C compiler instead of tcc.
+# atoy-sea: run a atoy game with the *sea* C compiler instead of tcc.
 #
-# Works as an AHOY_BIN drop-in for bell/run.sh: it forwards the same args
+# Works as an AHOY_BIN drop-in for atoy/run.sh: it forwards the same args
 # to the real ahoy-bin (to generate the C), then compiles that C with the
 # sea compiler and runs it.
 #
-#   AHOY_BIN=$PWD/ahoy-sea-compiler/bell-sea bell/run.sh editor
+#   AHOY_BIN=$PWD/ahoy-sea-compiler/atoy-sea atoy/run.sh editor
 #
-# or directly, from the bell directory:
+# or directly, from the atoy directory:
 #
-#   ../ahoy-sea-compiler/bell-sea -f editor/main.ahoy -D BACKEND_RAYLIB
+#   ../ahoy-sea-compiler/atoy-sea -f editor/main.ahoy -D BACKEND_RAYLIB
 #
 set -euo pipefail
 
@@ -17,15 +17,15 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ahoy_root="$(cd "$here/.." && pwd)"
 real_bin="${AHOY_REAL_BIN:-$ahoy_root/ahoy/ahoy-bin}"
 sea="${SEA_BIN:-$here/ccompiler}"
-bell_dir="$ahoy_root/bell"
+bell_dir="$ahoy_root/atoy"
 
 if [ ! -x "$real_bin" ]; then
-    echo "bell-sea: real ahoy-bin not found at $real_bin" >&2
+    echo "atoy-sea: real ahoy-bin not found at $real_bin" >&2
     echo "          set AHOY_REAL_BIN=/path/to/ahoy-bin" >&2
     exit 1
 fi
 if [ ! -x "$sea" ]; then
-    echo "bell-sea: sea compiler not found at $sea" >&2
+    echo "atoy-sea: sea compiler not found at $sea" >&2
     echo "          build it with:  (cd $here && ./build.sh)" >&2
     exit 1
 fi
@@ -78,11 +78,11 @@ while [ "$i" -le "$n" ]; do
 done
 
 if [ -z "$game" ]; then
-    echo "bell-sea: no -f <game> argument (this wrapper expects run.sh-style args)" >&2
+    echo "atoy-sea: no -f <game> argument (this wrapper expects run.sh-style args)" >&2
     exit 1
 fi
 
-# ahoy-bin is invoked from the bell directory by run.sh; mirror that.
+# ahoy-bin is invoked from the atoy directory by run.sh; mirror that.
 cd "$bell_dir"
 
 # --- 2. Generate ONE self-contained unity C with the real ahoy-bin.
@@ -122,16 +122,16 @@ if [ -n "$unity_prev" ]; then
     if cmp -s "$unity_prev" "$unity_c"; then
         touch -r "$unity_prev" "$unity_c"
         if [ -n "${SEA_HEADER_CACHE_DEBUG:-}" ]; then
-            echo "bell-sea: preserved unchanged unity mtime" >&2
+            echo "atoy-sea: preserved unchanged unity mtime" >&2
         fi
     elif [ -n "${SEA_HEADER_CACHE_DEBUG:-}" ]; then
-        echo "bell-sea: regenerated unity changed" >&2
+        echo "atoy-sea: regenerated unity changed" >&2
     fi
     rm -f "$unity_prev"
 fi
 
 if [ ! -s "$unity_c" ]; then
-    echo "bell-sea: expected generated unity C at $unity_c" >&2
+    echo "atoy-sea: expected generated unity C at $unity_c" >&2
     exit 1
 fi
 compile_c="$unity_c"
@@ -141,7 +141,7 @@ compile_c="$unity_c"
 # C-compilation step, including its link): keyed on the unity file plus
 # defines plus sea binary + key libraries, so edits always miss. Off with
 # AHOY_SEA_NOCACHE=1. This mirrors ahoy-bin's own sea cache
-# (~/.cache/ahoy/sea/build-*) for the tcc path, but for the bell-sea
+# (~/.cache/ahoy/sea/build-*) for the tcc path, but for the atoy-sea
 # wrapper (which bypasses ahoy-bin's cache). Warm hits are ~5ms (cp)
 # vs ~300ms cold compile, beating tcc's 50ms on iteration.
 raylib_dir="$ahoy_root/ahoy/repos/raylib/src"
@@ -151,7 +151,7 @@ sea_defines=()
 for d in "${defines[@]}"; do sea_defines+=(-D "$d"); done
 
 # Single-pass backend (AST -> machine code, no IR/regalloc/text-assembly)
-# is ~1.7x faster than the default multi-pass pipeline on bell's unity C
+# is ~1.7x faster than the default multi-pass pipeline on atoy's unity C
 # (~1.5s vs ~2.6s). Opt out with AHOY_SEA_NO_SINGLE_PASS=1 to use the
 # traditional IR pipeline. -token-pass selects the experimental
 # token-stream backend instead (falls back to the AST backend when it
@@ -173,7 +173,7 @@ elif [ -z "${AHOY_SEA_NO_SINGLE_PASS:-}" ]; then
     fi
     # The parser allocates hundreds of thousands of arena-backed AST nodes.
     # The default GC goal (100%) spends ~45ms rescanning them mid-parse on
-    # bell's 12MB unity. A higher goal cuts that with no change in peak RSS
+    # atoy's 12MB unity. A higher goal cuts that with no change in peak RSS
     # (the parser forces one full collection once the AST is complete).
     # Opt out by setting GOGC explicitly (e.g. GOGC=off).
     if [ -z "${GOGC:-}" ]; then
@@ -189,7 +189,7 @@ if [ -z "${AHOY_SEA_NOCACHE:-}" ]; then
 fi
 cached_exe=""
 if [ -n "$cache_key" ]; then
-    cached_exe="$cache_dir/bell-${base}-${cache_key}"
+    cached_exe="$cache_dir/atoy-${base}-${cache_key}"
     if [ -x "$cached_exe" ]; then
         echo "sea compiler: cache hit ($cached_exe), skipping C compile"
         cp "$cached_exe" "$out_bin"
@@ -206,7 +206,7 @@ echo "sea compiler: compiling $compile_c ..."
 progress_file="$(mktemp "${TMPDIR:-/tmp}/sea-compiler-progress.XXXXXX" 2>/dev/null || true)"
 
 # Build and reuse the compiler's shared-preamble cache (header expansion is
-# ~146ms of a cold bell C compile; with the cache it is skipped entirely).
+# ~146ms of a cold atoy C compile; with the cache it is skipped entirely).
 # The cache key covers defines/flags/include paths and header deps are
 # revalidated on every run, so edits still miss correctly. Opt out with
 # SEA_NO_HEADER_CACHE=1.
@@ -270,7 +270,7 @@ if [ -n "$cached_exe" ]; then
 fi
 fi
 
-# --- 5. Run it. Bell's own debug chatter (SPRDBG ...) is suppressed here
+# --- 5. Run it. Atoy's own debug chatter (SPRDBG ...) is suppressed here
 # so a sea production run prints just one line; real diagnostics on stderr
 # (e.g. the crash reporter) still pass through. -a so raylib's NUL-padded
 # output isn't treated as binary (which would swallow the crash report).

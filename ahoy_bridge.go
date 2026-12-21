@@ -59,7 +59,7 @@ type ahoyBridgeResult struct {
 }
 
 // isSelf reports whether path is this executable. Critical when ccompiler is
-// used as AHOY_BIN by bell/run.sh: without this check findAhoyBin would return
+// used as AHOY_BIN by atoy/run.sh: without this check findAhoyBin would return
 // ccompiler itself and every invocation would recursively fork another copy.
 func isSelf(path string) bool {
 	self, err := os.Executable()
@@ -91,7 +91,7 @@ func findAhoyBin() (string, error) {
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && !isSelf(p) {
 			return p, nil
 		}
-		// AHOY_BIN=mccompiler is how bell/run.sh selects this driver; fall
+		// AHOY_BIN=mccompiler is how atoy/run.sh selects this driver; fall
 		// through to the real ahoy-bin next to the repo instead of recursing.
 		if isSelf(p) {
 			goto search

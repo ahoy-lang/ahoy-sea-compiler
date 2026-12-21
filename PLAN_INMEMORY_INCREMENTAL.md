@@ -138,7 +138,7 @@ Ahoy AST (ahoy/pkg)
 ```
 
 Implemented subset:
-- self-contained `.ahoy` files (imports are rejected, so Bell falls back);
+- self-contained `.ahoy` files (imports are rejected, so Atoy falls back);
 - functions with `int`, `float`/`f64`, `f32`, `bool`, `char`, `string`/`str`
   and `void` params/returns;
 - local declarations with explicit or literal-inferred types;
@@ -161,9 +161,9 @@ the sibling `ahoy/pkg` module, wired through the `replace ahoy => ../ahoy/pkg`
 directive in `go.mod`; the C bridge/cache paths never invoke the native
 translator.
 
-### Bell `-sea` play/editor freeze (fixed)
+### Atoy `-sea` play/editor freeze (fixed)
 
-The first thing the editor's Play button does is `scene_save(...)`. Bell's
+The first thing the editor's Play button does is `scene_save(...)`. Atoy's
 scene writer grows an `ahoy_sb_*` buffer. Under spass,
 `caps[h] *= 2` in the grow loop never stored: `exAssignOp` pinned the lvalue
 address in a frame slot and then used the slot itself as the load/store
@@ -172,16 +172,16 @@ therefore never advanced and the editor spun at 100% CPU. `spass_expr.go`
 now reloads the pinned pointer separately for the load and the store (and
 reloads it again after arithmetic, because `/`/`%` use fixed RAX/RDX).
 `spass_compound_test.go` covers indexed globals, pointer derefs, doubles,
-bytes and struct members. Verified with `bell/run.sh -sea editor`: Play
+bytes and struct members. Verified with `atoy/run.sh -sea editor`: Play
 saves the scene, launches the game through `ahoy-bin`, and the editor stays
 responsive.
 
-The same investigation fixed four more backend faults that the Bell 2D shot
+The same investigation fixed four more backend faults that the Atoy 2D shot
 hit after the scene writer:
 
 - **Assignment conversion clobbered computed destinations.** Converting an
   int RHS to char/bool materialised it through the scratch dispenser, which
-  could reuse the register holding `px[...]`; Bell's light2d texture builder
+  could reuse the register holding `px[...]`; Atoy's light2d texture builder
   then stored through address 255. `exAssignStore` now pins computed
   addresses before conversion and reloads them immediately before the store.
 - **External large-struct arguments kept a register-based source address
@@ -212,12 +212,12 @@ hit after the scene writer:
   replaced a function's `Renderer r` in the flat locals map permanently.
   Blocks now snapshot/restore their immediate declarations (and NoScope
   multi-declarator groups) on exit. This fixed a class of wrong-slot
-  accesses across Bell (the editor/game code shadows short names heavily).
+  accesses across Atoy (the editor/game code shadows short names heavily).
 
-After these fixes the Bell 2D `DEMO_SHOT` run completes all 90 frames and
+After these fixes the Atoy 2D `DEMO_SHOT` run completes all 90 frames and
 prints its summary (`frames: 90`, 39 spawned nodes) under spass. The default
 IR pipeline still has a separate tilemap-array crash; use the default
-spass/auto path for Bell.
+spass/auto path for Atoy.
 
 ## Using it
 
@@ -229,9 +229,9 @@ ccompiler game.ahoy -token-pass -incremental -run
 ccompiler game.ahoy -native-ahoy -run        # Phase 2 subset, falls back
 AHOY_SEA_NATIVE=1 ccompiler game.ahoy -run   # same via env
 
-# Drop-in AHOY_BIN for bell/run.sh (accepts ahoy-bin's -f/-r spelling):
-AHOY_BIN=/path/to/ahoy-sea-compiler/ccompiler bell/run.sh shot 2d
-AHOY_BIN=/path/to/ahoy-sea-compiler/ccompiler bell/run.sh shot 2d -cache
+# Drop-in AHOY_BIN for atoy/run.sh (accepts ahoy-bin's -f/-r spelling):
+AHOY_BIN=/path/to/ahoy-sea-compiler/ccompiler atoy/run.sh shot 2d
+AHOY_BIN=/path/to/ahoy-sea-compiler/ccompiler atoy/run.sh shot 2d -cache
 
 # When AHOY_BIN points at ccompiler, ccompiler locates the real ahoy-bin
 # itself. Override explicitly if it is somewhere unusual:
@@ -263,9 +263,9 @@ immediately instead of forking.
 |---|---:|---:|---:|
 | `hello.ahoy` in-memory | ~20 ms | ~0.5 ms | small |
 | `hello.ahoy` native subset | ~10 ms | n/a (no native cache) | small |
-| Bell 2D (`shot`, token backend) | ~0.8 s | ~10 ms | ~323 MB |
-| Bell 2D (`spass`, cold) | ~0.9 s | — | ~821 MB |
-| Bell 2D (default pipeline, cold) | ~1.8 s | — | ~1.26 GB |
+| Atoy 2D (`shot`, token backend) | ~0.8 s | ~10 ms | ~323 MB |
+| Atoy 2D (`spass`, cold) | ~0.9 s | — | ~821 MB |
+| Atoy 2D (default pipeline, cold) | ~1.8 s | — | ~1.26 GB |
 | `hello.c` | ~20 ms | ~1 ms | small |
 
 Cold numbers are idle-machine figures; they rise with system load. Warm
@@ -275,7 +275,7 @@ edit cannot be missed; the rest is copying the cached executable.
 The warm column skips ahoy-bin, Ahoy parse/lint/codegen, sea preprocess/parse/
 codegen and link: it validates the manifest and copies the cached executable.
 
-Current backend status: Bell 2D now runs through spass (the default in-memory
+Current backend status: Atoy 2D now runs through spass (the default in-memory
 path) and completes its 90-frame shot. The old IR pipeline still has a
 separate tilemap-array crash; if you explicitly set `AHOY_SEA_BACKEND=default`
 and hit it, use the default auto/spass path (or `-token-pass`) meanwhile.
@@ -298,12 +298,12 @@ affect the editor's Play launch path.
   the bridge.
 - `ccompiler hello.c -incremental` twice: second run reuses the linked binary.
 - Mixing `.a`/`.o`/`.so` inputs still links.
-- `AHOY_BIN=ccompiler bell/run.sh shot 2d -cache` works twice; the second run
+- `AHOY_BIN=ccompiler atoy/run.sh shot 2d -cache` works twice; the second run
   is warm and does not fork ccompiler recursively.
 - `ccompiler hello.ahoy -native-ahoy -run` compiles through the native subset;
   an array program prints the fallback note and still runs through the C
   bridge.
-- `bell/run.sh -sea editor` (bell-sea) Play/Play Game saves the scene, launches
+- `atoy/run.sh -sea editor` (atoy-sea) Play/Play Game saves the scene, launches
   the game, and keeps the editor responsive (verified with an auto-play smoke
   hook; the hook was removed after testing).
 - `go test ./...` in both trees passes (native, bridge, cache and spass

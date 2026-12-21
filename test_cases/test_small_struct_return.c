@@ -1,6 +1,6 @@
 /* Regression: 9-16 byte struct returns use RAX:RDX in SysV AMD64.
  * The single-pass backend only loaded RAX, so ret1/ret2 were garbage
- * (bell's tree_panel_return {int ret0..ret3;}, 16 bytes, picked up a
+ * (atoy's tree_panel_return {int ret0..ret3;}, 16 bytes, picked up a
  * bogus tree_click index and hit an array-bounds crash).
  */
 typedef struct { int a, b, c, d; } R;

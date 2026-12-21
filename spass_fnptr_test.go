@@ -33,7 +33,7 @@ int main(void) {
 	}
 }
 
-// Regression: bell's engine/glue.h declares a local function pointer
+// Regression: atoy's engine/glue.h declares a local function pointer
 // (`void (*finish)(void);`) inside ahoy_gfx_finish. The parser used to fail
 // with "expected identifier", so `./run.sh editor -sea` could not compile
 // at all. Function-pointer declarators are now parsed as plain pointers;

@@ -893,7 +893,7 @@ func (st *faState) parseDirective(line string, lineno int) error {
 		// Emitter uses `.byte 0` for small (<=255-byte) global arrays and
 		// `.zero N` for the tail. Supporting the narrow integer directives
 		// keeps those globals on the in-process assembler path instead of
-		// falling all the way back to GNU as (a ~3.5s penalty on bell).
+		// falling all the way back to GNU as (a ~3.5s penalty on atoy).
 		width := 1
 		if dir == ".word" || dir == ".short" {
 			width = 2

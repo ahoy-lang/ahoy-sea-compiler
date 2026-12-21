@@ -20,10 +20,10 @@ func TestSplitCleanedLinesMatchesOldChain(t *testing.T) {
 		t.Fatalf("synthetic mismatch:\n got=%q\nwant=%q", got, want)
 	}
 
-	path := "../bell/output/bell_unity.c"
+	path := "../atoy/output/bell_unity.c"
 	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Skip("no bell unity:", err)
+		t.Skip("no atoy unity:", err)
 	}
 	got = strings.Join(splitCleanedLines(string(b)), "\n")
 	want = stripComments(joinContinuedLines(string(b)))
