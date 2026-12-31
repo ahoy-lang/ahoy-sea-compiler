@@ -1383,6 +1383,8 @@ func runCompiler() {
 			// Opt out of parallel code emission; use the sequential
 			// fallback.
 			options.NoParallelEmit = true
+		case arg == "-no-default-raylib" || arg == "-no-raylib":
+			options.NoDefaultRaylib = true
 		case arg == "-single-pass":
 			// Experimental TCC-style backend: AST straight to machine
 			// code, no IR / regalloc / assembly text. -O0 spills at
